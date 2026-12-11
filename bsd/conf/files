@@ -382,6 +382,11 @@ bsd/security/audit/audit_worker.c		optional config_audit
 bsd/pthread/pthread_shims.c		standard
 bsd/pthread/pthread_priority.c		standard
 bsd/pthread/pthread_workqueue.c		standard
+# pearOS: the pthread provider (Apple libpthread), normally a kext.
+bsd/pthread/pear_pthread_provider.c	standard
+bsd/pthread/libpthread/kern/lp_kern_init.c		standard
+bsd/pthread/libpthread/kern/lp_kern_support.c	standard
+bsd/pthread/libpthread/kern/lp_kern_synch.c	standard
 
 bsd/kern/bsd_init.c			standard
 ./init_sysent.c				standard

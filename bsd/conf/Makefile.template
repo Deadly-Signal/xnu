@@ -78,6 +78,20 @@ COMP_SUBDIRS =
 tcp_cubic.o_CWARNFLAGS_ADD += -Wno-implicit-int-float-conversion
 
 #
+# pearOS: the pthread provider (vendored Apple libpthread).
+#
+# It was written to be compiled as a kext against the Kerne.framework headers;
+# in the kernel its private headers shadow XNU's bsd/sys/pthread_internal.h and
+# its own <pthread/*> and <sys/qos*.h> headers take precedence. Keep these
+# includes local to the provider's three translation units.
+#
+LIBPTHREAD_DIR = $(SRCROOT)/bsd/pthread/libpthread
+LIBPTHREAD_INCFLAGS = -I$(LIBPTHREAD_DIR) -I$(LIBPTHREAD_DIR)/include -I$(LIBPTHREAD_DIR)/private
+lp_kern_init.o_INCFLAGS += $(LIBPTHREAD_INCFLAGS)
+lp_kern_support.o_INCFLAGS += $(LIBPTHREAD_INCFLAGS)
+lp_kern_synch.o_INCFLAGS += $(LIBPTHREAD_INCFLAGS)
+
+#
 # Enforce semantic types
 #
 

@@ -9,7 +9,7 @@ include $(MakeInc_def)
 OBJS = externs.o main.o mkheaders.o mkioconf.o mkmakefile.o	\
 	openp.o searchp.o lexer.yy.o parser.o
 
-CFLAGS = -isysroot $(HOST_SDKROOT) -mmacosx-version-min=$(HOST_OS_VERSION) -g -O0 -I$(SOURCE) -I.
+CFLAGS = $(HOST_COMPAT_CFLAGS) -isysroot $(HOST_SDKROOT) -mmacosx-version-min=$(HOST_OS_VERSION) -g -O0 -I$(SOURCE) -I.
 CFLAGS += -DYY_NO_INPUT
 
 WARNFLAGS = -Wall
@@ -18,7 +18,7 @@ LDFLAGS = -isysroot $(HOST_SDKROOT) -mmacosx-version-min=$(HOST_OS_VERSION)
 
 config: $(OBJS)
 	@$(LOG_HOST_LD) "$@"
-	$(_v)$(HOST_CC) $(LDFLAGS) -o $@ $^
+	$(_v)$(HOST_CC) $(LDFLAGS) -o $@ $^ $(HOST_COMPAT_LIBS)
 	@$(LOG_HOST_CODESIGN) "$@"
 	$(_v)env CODESIGN_ALLOCATE=$(HOST_CODESIGN_ALLOCATE) $(HOST_CODESIGN) -s - $@
 

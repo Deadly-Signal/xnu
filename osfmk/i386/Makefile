@@ -7,6 +7,7 @@ include $(MakeInc_cmd)
 include $(MakeInc_def)
 
 EXPORT_ONLY_FILES =	\
+		    acpi.h \
 		    apic.h \
 		    asm.h \
 		    atomic.h \

@@ -377,7 +377,13 @@ is_IOCPU_disabled(void)
 static bool
 is_IOCPU_disabled(void)
 {
-	return true;
+	/*
+	 * pearOS: the generic IOCPU behaviour is not ARM-specific. It used to
+	 * be disabled on x86 because AppleACPICPU supplies its own start path;
+	 * the in-kernel PearCPU driver uses this base class, which also keeps
+	 * the CPU group (and therefore power management) populated.
+	 */
+	return false;
 }
 #endif /* !USE_APPLEARMSMP */
 

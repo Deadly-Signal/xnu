@@ -3955,7 +3955,10 @@ static void
 cs_blob_cleanup(struct cs_blob *blob)
 {
 	if (blob->csb_entitlements != NULL) {
-		amfi->OSEntitlements_invalidate(blob->csb_entitlements);
+		/* pearOS: without AMFI there is nothing to invalidate. */
+		if (amfi != NULL) {
+			amfi->OSEntitlements_invalidate(blob->csb_entitlements);
+		}
 		osobject_release(blob->csb_entitlements);
 		blob->csb_entitlements = NULL;
 	}
@@ -4483,6 +4486,15 @@ accelerate_entitlement_queries(
 	 * context on its own.
 	 */
 	assert(ret == KERN_NOT_SUPPORTED);
+
+	/*
+	 * pearOS: a kernel without the AMFI kext has no entitlement engine to
+	 * accelerate or adjust with. The un-accelerated CE context created
+	 * earlier stays valid, so this is not an error.
+	 */
+	if (amfi == NULL) {
+		return 0;
+	}
 
 	if (amfi->OSEntitlements.adjustContext != NULL) {
 		ret = amfi->OSEntitlements.adjustContext(cs_blob->csb_entitlements, cs_blob, NULL);

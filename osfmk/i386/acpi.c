@@ -704,28 +704,47 @@ acpi_find_table(uintptr_t rsdp_physaddr, const char *signature)
 }
 
 /*
- * Returns the count of enabled logical processors present in the ACPI
- * MADT, or 0 if the MADT could not be located.
+ * pearOS: MADT entry type 9 (ACPI 4.0 and later) describes a processor with
+ * a 32-bit local x2APIC ID. The Acpi_v1.h headers shipped with XNU predate
+ * it, so declare the layout here. The flags field uses the same bit
+ * assignment as ACPI_MADT_LFLAGS: bit 0 means "processor enabled".
  */
-uint32_t
-acpi_count_enabled_logical_processors(void)
+#define APIC_LOCAL_X2APIC       9
+typedef struct madt_local_x2apic {
+	APIC_HEADER_DEF
+	UINT16                  Reserved;
+	UINT32                  LocalX2ApicId;
+	UINT32                  Flags;
+	UINT32                  Uid;
+} MADT_LOCAL_X2APIC;
+
+/*
+ * Walk the MADT and collect the local APIC IDs of enabled processors.
+ *
+ * apic_ids may be NULL, in which case the processors are only counted.
+ * Otherwise at most max_ids IDs are stored. The return value is the number
+ * of IDs stored (or, with a NULL apic_ids, the total number of enabled
+ * processors found).
+ */
+static uint32_t
+acpi_collect_madt_processors(uint32_t *apic_ids, uint32_t max_ids)
 {
 	MULTIPLE_APIC_TABLE *madtp;
 	void *end_ptr;
 	APIC_HEADER *next_apic_entryp;
-	uint32_t enabled_cpu_count = 0;
+	uint32_t cpu_count = 0;
 	uint64_t rsdp_physaddr;
 
 	rsdp_physaddr = efi_get_rsdp_physaddr();
 	if (__improbable(rsdp_physaddr == 0)) {
-		DBG("acpi_count_enabled_logical_processors: Could not get RSDP physaddr from EFI.\n");
+		DBG("acpi_collect_madt_processors: Could not get RSDP physaddr from EFI.\n");
 		return 0;
 	}
 
 	madtp = (MULTIPLE_APIC_TABLE *)acpi_find_table(rsdp_physaddr, ACPI_SIG_MADT);
 
 	if (__improbable(madtp == NULL)) {
-		DBG("acpi_count_enabled_logical_processors: Could not find the MADT.\n");
+		DBG("acpi_collect_madt_processors: Could not find the MADT.\n");
 		return 0;
 	}
 
@@ -733,14 +752,23 @@ acpi_count_enabled_logical_processors(void)
 	next_apic_entryp = (APIC_HEADER *)((uintptr_t)madtp + sizeof(MULTIPLE_APIC_TABLE));
 
 	while ((void *)next_apic_entryp < end_ptr) {
+		uint32_t apic_id = 0;
+		boolean_t enabled = FALSE;
+
 		switch (next_apic_entryp->Type) {
 		case APIC_PROCESSOR:
 		{
 			MADT_PROCESSOR_APIC *madt_procp = (MADT_PROCESSOR_APIC *)next_apic_entryp;
-			if (madt_procp->ProcessorEnabled) {
-				enabled_cpu_count++;
-			}
+			apic_id = madt_procp->LocalApicId;
+			enabled = madt_procp->ProcessorEnabled;
+			break;
+		}
 
+		case APIC_LOCAL_X2APIC:
+		{
+			MADT_LOCAL_X2APIC *madt_procp = (MADT_LOCAL_X2APIC *)next_apic_entryp;
+			apic_id = madt_procp->LocalX2ApicId;
+			enabled = (madt_procp->Flags & 1) != 0;
 			break;
 		}
 
@@ -750,8 +778,42 @@ acpi_count_enabled_logical_processors(void)
 			break;
 		}
 
+		if (enabled) {
+			if (apic_ids != NULL) {
+				if (cpu_count >= max_ids) {
+					break;
+				}
+				apic_ids[cpu_count] = apic_id;
+			}
+			cpu_count++;
+		}
+
+		/* A malformed zero-length entry would never advance the walk. */
+		if (next_apic_entryp->Length == 0) {
+			break;
+		}
 		next_apic_entryp = (APIC_HEADER *)((uintptr_t)next_apic_entryp + next_apic_entryp->Length);
 	}
 
-	return enabled_cpu_count;
+	return cpu_count;
+}
+
+/*
+ * Returns the count of enabled logical processors present in the ACPI
+ * MADT, or 0 if the MADT could not be located.
+ */
+uint32_t
+acpi_count_enabled_logical_processors(void)
+{
+	return acpi_collect_madt_processors(NULL, 0);
+}
+
+uint32_t
+acpi_get_enabled_processor_apic_ids(uint32_t *apic_ids, uint32_t max_ids)
+{
+	if (apic_ids == NULL || max_ids == 0) {
+		return 0;
+	}
+
+	return acpi_collect_madt_processors(apic_ids, max_ids);
 }

@@ -360,7 +360,12 @@ random_cpu_init(int cpu)
 	assert3s(cpu, !=, boot_cpu_id);
 
 	if (!prng_ready) {
-		panic("random_cpu_init: kernel prng has not been installed");
+		/*
+		 * pearOS: a bare mach_kernel has no corecrypto kext, so the
+		 * kernel PRNG was never installed. There is no per-CPU
+		 * generator to initialize; the early DRBG needs none.
+		 */
+		return;
 	}
 
 	prng_funcs.initgen(prng_ctx, cpu);
@@ -370,6 +375,17 @@ random_cpu_init(int cpu)
 __mockable void
 read_random(void * buffer, u_int numbytes)
 {
+	if (__improbable(!prng_ready)) {
+		/*
+		 * pearOS: read_random() is reached before (or, without a
+		 * corecrypto kext, instead of) register_and_init_prng().
+		 * Use the early DRBG rather than call through a NULL
+		 * prng_funcs table.
+		 */
+		read_erandom(buffer, numbytes);
+		return;
+	}
+
 	prng_funcs.refresh(prng_ctx);
 	read_random_generate(buffer, numbytes);
 }
@@ -417,6 +433,15 @@ write_random(void * buffer, u_int numbytes)
 	 * hence we always pass the entire seed below, even if it isn't "full".
 	 */
 	uint8_t seed[SHA512_DIGEST_LENGTH] = {0};
+
+	if (__improbable(!prng_ready)) {
+		/*
+		 * pearOS: no kernel PRNG to reseed. The input is platform
+		 * entropy that the early DRBG already mixed in, so there is
+		 * nothing to do and nothing to leak.
+		 */
+		return 0;
+	}
 
 	if (numbytes > SHA512_DIGEST_LENGTH) {
 		/* hash the input to minimize the time we need to hold the lock */

@@ -34,7 +34,18 @@
 
 struct ksyn_waitq_element {
 #if __LP64__
-	char opaque[48];
+	/*
+	 * The pthread provider owns this structure (Apple's libpthread
+	 * kern/synch_internal.h); XNU only reserves space for it inside
+	 * struct uthread. The reserve must match the provider exactly or the
+	 * provider writes past the uthread.
+	 *
+	 * Provider layout on LP64: TAILQ link (16) + queue pointer (8) +
+	 * thread (8) + state/flags (4) + lockseq (4) + count (4) +
+	 * psynchretval (4) + uthread pointer (8) = 56 bytes, align 8, with
+	 * kwe_uth at offset 48. Libpthread-539.100.4 asserts this itself.
+	 */
+	char opaque[56];
 #else
 	char opaque[32];
 #endif

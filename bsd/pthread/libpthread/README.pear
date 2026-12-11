@@ -1,0 +1,62 @@
+# Vendored: Apple libpthread (kernel provider)
+
+Source: https://github.com/apple-oss-distributions/libpthread
+Tag:    libpthread-539.100.4
+Commit: 1f4f5265b319111142f1bf3a27d4484ef5a98314
+License: Apple Public Source License 2.0 (see the header of every file)
+
+Only the kernel-side trees are vendored:
+
+- `kern/`     - the provider itself (`kern_init.c`, `kern_support.c`,
+                `kern_synch.c` renamed to `lp_kern_*.c`)
+- `include/`  - headers the provider includes as `<pthread/...>`/`<sys/...>`
+- `private/`  - the corresponding private headers
+
+On macOS these are built into the `com.apple.kec.pthread` kext. pearOS boots a
+bare mach_kernel, so they are compiled into the kernel instead and registered by
+`bsd/pthread/pear_pthread_provider.c`. See `docs/PTHREAD-PROVIDER.md`.
+
+## Local modifications
+
+Kept deliberately small and commented in place:
+
+1. `kern/lp_*.c` - renamed from `kern_*.c` so the object names do not collide
+   with XNU's own kernel objects.
+2. `kern/kern_internal.h` - include guard renamed (`_SYS_PTHREAD_INTERNAL_H_`
+   collides with XNU's `bsd/sys/pthread_internal.h`), `kern/...` includes made
+   local, `<TargetConditionals.h>` only outside the kernel.
+3. `kern/kern_internal.h` - kernel type includes pulled before
+   `<sys/pthread_shims.h>` so `bsd/sys/signalvar.h` (reached through
+   `<sys/user.h>`) sees `proc_t`/`thread_t`; the provider's
+   `struct ksyn_waitq_element` tag renamed to `lpt_ksyn_waitq_element` after
+   XNU's headers are parsed, since `bsd/sys/pthread_internal.h` reserves the
+   same tag as opaque bytes inside `struct uthread`; the BSD-only
+   `_pthread_set_flags_t` prototype now uses XNU's equivalent
+   `workq_set_self_flags` enum instead of the userspace `pthread/qos*.h`;
+   `port_name_to_thread()` prototype updated for `xnu-12377`'s options
+   argument; LP64 layout assertions added against the uthread reserve.
+4. `include/pthread/qos.h` - SDK-only `sys/_pthread/_pthread_{attr,t}_t.h`
+   includes guarded to `!KERNEL` (they only feed userspace prototypes).
+5. `kern/kern_trace.h` - `VM_UNSLIDE()` makes the `void *` -> `vm_offset_t`
+   pun explicit.
+6. `kern/lp_kern_support.c` - uses the in-kernel `mach_vm_map_kernel()` /
+   `mach_vm_allocate_kernel()` with `vm_map_kernel_flags_t` instead of the
+   userspace `mach_vm_*()` trap wrappers and `VM_MAKE_TAG()`; `vm_fault()`
+   passes the new wire-tag argument; `panic_plain()` for `__func__` format
+   strings; `CAST_USER_ADDR_T(NULL)` where `user_addr_t` is an integer.
+7. `kern/lp_kern_synch.c` - `ksyn_kwq_key()` helper for the `uintptr_t` kwq
+   argument of the kernel callbacks, and `void *` casts at the
+   `psynch_wait_wakeup()` boundary; `port_name_to_thread()` options argument.
+8. `kern/lp_kern_init.c` - does not redefine `pthread_kern` or
+   `current_uthread()`: the kernel core already provides both
+   (`bsd/pthread/pthread_shims.c`, `bsd/kern/kern_proc.c`).
+
+Do not "improve" the synchroniser algorithms here. Changes should stay at the
+compatibility boundary, so the provider can be re-synced with upstream.
+
+## Updating
+
+When re-vendoring a newer tag, re-check the provider's compile-time assertions
+in `kern/kern_internal.h` (especially the size and layout of
+`struct ksyn_waitq_element`) against the reserve in
+`xnu/bsd/sys/pthread_internal.h`.

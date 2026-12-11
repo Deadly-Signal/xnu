@@ -328,6 +328,14 @@ static void tcp_flow_ecn_perf_stats(struct ifnet_stats_per_flow *ifs,
 
 static aes_encrypt_ctx tfo_ctx; /* Crypto-context for TFO */
 
+/*
+ * pearOS: TFO needs AES to mint its cookies, and AES comes from the
+ * corecrypto kext. When that provider is absent the key setup fails and
+ * there is no usable context, so clear the enable bits instead of running
+ * connections through an uninitialised cipher (see tcp_tfo_init()).
+ */
+static bool tfo_ctx_ready = false;
+
 /* TCP RST duplicate suppression */
 static LCK_ATTR_DECLARE(tcp_rst_rlc_attr, 0, 0);
 static LCK_GRP_DECLARE(tcp_rst_rlc_mtx_grp, "rst_rlc");
@@ -432,6 +440,15 @@ tcp_tfo_gen_cookie(struct inpcb *inp, u_char *out __sized_by(blk_size), size_t b
 	bzero(&in[0], CCAES_BLOCK_SIZE);
 	bzero(&out[0], CCAES_BLOCK_SIZE);
 
+	/*
+	 * pearOS: with no AES provider the cookie cannot be minted. Return
+	 * zeroes; TFO is disabled in tcp_tfo_init() in that case, so this is
+	 * only a defensive path (an all-zero cookie never validates).
+	 */
+	if (__improbable(!tfo_ctx_ready)) {
+		return;
+	}
+
 	if (isipv6) {
 		memcpy(in, &inp->in6p_faddr, sizeof(struct in6_addr));
 	} else {
@@ -495,6 +512,13 @@ tcp_sysctl_fastopenkey(__unused struct sysctl_oid *oidp, __unused void *arg1,
 			    "%s: sscanf() != 1, error EINVAL", __func__);
 			goto exit;
 		}
+	}
+
+	/* pearOS: refuse a new TFO key when there is no AES provider. */
+	if (__improbable(!tfo_ctx_ready)) {
+		printf("TCP fastopen key rejected: AES is unavailable\n");
+		error = ENOTSUP;
+		goto exit;
 	}
 
 	aes_encrypt_key128((u_char *)key, &tfo_ctx);
@@ -603,7 +627,19 @@ tcp_tfo_init(void)
 	u_char key[TCP_FASTOPEN_KEYLEN];
 
 	read_frandom(key, sizeof(key));
-	aes_encrypt_key128(key, &tfo_ctx);
+	/*
+	 * pearOS: AES may be unavailable (no corecrypto kext). AES,
+	 * aes_encrypt_key128() returns aes_error in that case, and TFO must not
+	 * be left enabled because tcp_tfo_gen_cookie() would use an
+	 * uninitialised context.
+	 */
+	if (aes_encrypt_key128(key, &tfo_ctx) != aes_good) {
+		printf("TCP fastopen disabled: AES is unavailable\n");
+		tcp_fastopen = 0;
+		tfo_ctx_ready = false;
+		return;
+	}
+	tfo_ctx_ready = true;
 }
 
 static u_char isn_secret[32];

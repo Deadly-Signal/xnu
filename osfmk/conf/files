@@ -317,6 +317,7 @@ osfmk/vm/vm_shared_region.c		standard
 osfmk/vm/vm_shared_region_pager.c	standard
 osfmk/vm/vm_dyld_pager.c		standard
 osfmk/vm/vm_swapfile_pager.c		standard
+osfmk/vm/vm_link_compat.c		standard
 osfmk/vm/vm_tests.c			optional config_xnupost
 osfmk/vm/vm_upl.c			standard
 osfmk/vm/vm_user.c			standard

@@ -103,12 +103,12 @@ ifeq ($(VERBOSE),YES)
 	_v =
 	_vstdout =
 	_vstderr =
-	XCRUN = /usr/bin/xcrun -verbose
+	XCRUN ?= xcrun -verbose
 else
 	_v = @
 	_vstdout = > /dev/null
 	_vstderr = 2> /dev/null
-	XCRUN = /usr/bin/xcrun
+	XCRUN ?= xcrun
 endif
 
 VERBOSE_GENERATED_MAKE_FRAGMENTS = NO
@@ -339,7 +339,7 @@ MKDIR = /bin/mkdir -p
 CHMOD = /bin/chmod
 FIND = /usr/bin/find
 XARGS = /usr/bin/xargs
-PAX = /bin/pax
+PAX ?= pax
 BASENAME = /usr/bin/basename
 DIRNAME = /usr/bin/dirname
 TR = /usr/bin/tr
@@ -347,7 +347,7 @@ TOUCH = /usr/bin/touch
 SLEEP = /bin/sleep
 AWK = /usr/bin/awk
 SED = /usr/bin/sed
-PLUTIL = /usr/bin/plutil
+PLUTIL ?= plutil
 PATCH = /usr/bin/patch
 GREP = /usr/bin/grep
 
@@ -358,6 +358,9 @@ GREP = /usr/bin/grep
 ifeq ($(origin HOST_OS_VERSION),undefined)
 	export HOST_OS_VERSION	:= $(shell sw_vers -productVersion)
 endif
+HOST_COMPAT_CFLAGS ?= -include $(HOST_SDKROOT)/usr/include/compat/hostcompat.h -I$(HOST_SDKROOT)/usr/include/compat $(if $(UNIXNU_HOST_CCTOOLS_INCLUDE),-I$(UNIXNU_HOST_CCTOOLS_INCLUDE)) -I$(SRCROOT)/EXTERNAL_HEADERS
+HOST_COMPAT_LIBS ?= -L$(HOST_SDKROOT)/usr/lib -lhostcompat -luuid
+HOST_CSH ?= csh
 ifeq ($(origin HOST_CC),undefined)
 	export HOST_CC		:= $(shell $(XCRUN) -sdk $(HOST_SDKROOT) -find clang)
 endif
@@ -371,7 +374,7 @@ ifeq ($(origin HOST_GM4),undefined)
 	export HOST_GM4		:= $(shell $(XCRUN) -sdk $(HOST_SDKROOT) -find gm4)
 endif
 ifeq ($(origin HOST_CODESIGN),undefined)
-	export HOST_CODESIGN	:= /usr/bin/codesign
+	export HOST_CODESIGN	:= codesign
 endif
 ifeq ($(origin HOST_CODESIGN_ALLOCATE),undefined)
 	export HOST_CODESIGN_ALLOCATE	:= $(shell $(XCRUN) -sdk $(HOST_SDKROOT) -find codesign_allocate)

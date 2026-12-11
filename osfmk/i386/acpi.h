@@ -49,6 +49,17 @@ extern void        acpi_sleep_kernel(acpi_sleep_callback func, void * refcon);
 extern void        acpi_idle_kernel(acpi_sleep_callback func, void * refcon);
 void install_real_mode_bootstrap(void *prot_entry);
 extern uint32_t    acpi_count_enabled_logical_processors(void);
+
+/*
+ * pearOS: collect the local APIC IDs of the enabled logical processors
+ * described by the ACPI MADT, in firmware order. At most max_ids IDs are
+ * written to apic_ids; the return value is the number of IDs stored. Zero
+ * means the firmware tables could not be read.
+ *
+ * The platform CPU driver needs the IDs themselves, not just a count, to
+ * register and start the processors through ml_processor_register().
+ */
+extern uint32_t    acpi_get_enabled_processor_apic_ids(uint32_t *apic_ids, uint32_t max_ids);
 #endif  /* ASSEMBLER */
 
 #endif /* !_I386_ACPI_H_ */

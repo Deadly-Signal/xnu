@@ -511,7 +511,10 @@ csblob_invalidate_flags(struct cs_blob *csblob)
 	}
 
 	if (csblob->csb_entitlements != NULL) {
-		amfi->OSEntitlements_invalidate(csblob->csb_entitlements);
+		/* pearOS: without AMFI there is nothing to invalidate. */
+		if (amfi != NULL) {
+			amfi->OSEntitlements_invalidate(csblob->csb_entitlements);
+		}
 	}
 
 	printf("Invalidated flags, old %x new %x\n", current_flags, csblob->csb_flags);
@@ -790,7 +793,12 @@ csblob_entitlements_dictionary_copy(struct cs_blob *csblob)
 		return NULL;
 	}
 	if (!amfi) {
-		panic("CoreEntitlements: missing AMFI bridge\n");
+		/*
+		 * pearOS: a kernel without the AMFI kext has no entitlement
+		 * database to convert from, so report "no entitlements".
+		 */
+		printf("CoreEntitlements: no AMFI bridge in this kernel\n");
+		return NULL;
 	}
 	return amfi->OSEntitlements_asdict(csblob->csb_entitlements);
 }

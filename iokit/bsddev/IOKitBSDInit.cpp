@@ -1572,6 +1572,15 @@ IOTaskHasStringEntitlement(task_t task, const char *entitlement, const char *val
 	if (task == kernel_task || entitlement == NULL || value == NULL) {
 		return false;
 	}
+
+	/*
+	 * pearOS: with no AMFI kext there is no entitlement database, so no
+	 * task can hold an entitlement. Deny rather than dereference NULL.
+	 */
+	if (amfi == NULL) {
+		return false;
+	}
+
 	proc_t proc = (proc_t)get_bsdtask_info(task);
 
 	if (proc == NULL) {
@@ -1615,6 +1624,12 @@ IOTaskHasEntitlement(task_t task, const char *entitlement)
 	if (task == kernel_task || entitlement == NULL) {
 		return false;
 	}
+
+	/* pearOS: no AMFI kext means no entitlement database. Deny. */
+	if (amfi == NULL) {
+		return false;
+	}
+
 	proc_t proc = (proc_t)get_bsdtask_info(task);
 
 	if (proc == NULL) {
@@ -1695,6 +1710,12 @@ IOTaskGetEntitlement(task_t task, const char *entitlement)
 	if (task == kernel_task || entitlement == NULL) {
 		return NULL;
 	}
+
+	/* pearOS: no AMFI kext means no entitlement database. */
+	if (amfi == NULL) {
+		return NULL;
+	}
+
 	proc_t proc = (proc_t)get_bsdtask_info(task);
 
 	if (proc == NULL) {
@@ -1734,6 +1755,12 @@ IOTaskHasEntitlementAsBooleanOrObject(task_t task, const char *entitlement)
 	if (task == kernel_task || entitlement == NULL) {
 		return false;
 	}
+
+	/* pearOS: no AMFI kext means no entitlement database. */
+	if (amfi == NULL) {
+		return false;
+	}
+
 	proc_t proc = (proc_t)get_bsdtask_info(task);
 
 	if (proc == NULL) {

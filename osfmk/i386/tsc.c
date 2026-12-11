@@ -254,6 +254,15 @@ tsc_init(void)
 	}
 	}
 
+	/*
+	 * Some virtualized EFI firmware does not expose MSR_PLATFORM_INFO or
+	 * IA32_PERF_STS, leaving the bus ratio at zero. Treat the TSC as running
+	 * at the bus frequency rather than dividing by zero below.
+	 */
+	if (tscGranularity == 0) {
+		tscGranularity = 1;
+	}
+
 	if (busFreq != 0) {
 		busFCvtt2n = ((1 * Giga) << 32) / busFreq;
 		busFCvtn2t = 0xFFFFFFFFFFFFFFFFULL / busFCvtt2n;

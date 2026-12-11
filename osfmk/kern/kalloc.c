@@ -1037,10 +1037,12 @@ kalloc_type_view_parse(const kalloc_type_variant_t type)
 		panic("kalloc_type_view_parse: wasn't able to determine kc format");
 	}
 
-	if (kc_format == KCFormatStatic) {
+	if (kc_format == KCFormatStatic || kc_format == KCFormatDynamic) {
 		/*
 		 * If kc is static or KCGEN, __kalloc_type sections from kexts and
-		 * xnu are coalesced.
+		 * xnu are coalesced.  A bare x86 mach_kernel (KCFormatDynamic) also
+		 * links the coalesced sections directly, so parse them the same way
+		 * instead of panicking.
 		 */
 		kalloc_type_view_copy(type,
 		    kalloc_type_var(type, sec_start),
@@ -1870,6 +1872,15 @@ kalloc_type_view_init_fixed(void)
 	kt_count = kalloc_type_view_parse(KTV_FIXED);
 	assert(kt_count < KALLOC_TYPE_SIZE_MASK);
 
+	if (kt_count == 0) {
+		/*
+		 * A compiler without the XNU signature builtins classifies every
+		 * view as data-only. Their zones were assigned while parsing, so
+		 * there is no signature skip list to build.
+		 */
+		return;
+	}
+
 #if MACH_ASSERT
 	vm_size_t sig_slist_size = (size_t) kt_count * sizeof(uint16_t);
 	vm_size_t kt_buffer_size = (size_t) kt_count * sizeof(kalloc_type_view_t);
@@ -1989,6 +2000,11 @@ kalloc_type_view_init_var(void)
 	 */
 	kt_count = kalloc_type_view_parse(KTV_VAR);
 	assert(kt_count < UINT32_MAX);
+
+	if (kt_count == 0) {
+		/* See kalloc_type_view_init_fixed() for the data-only fallback. */
+		return;
+	}
 
 #if MACH_ASSERT
 	vm_size_t sig_slist_size = (size_t) kt_count * sizeof(uint32_t);

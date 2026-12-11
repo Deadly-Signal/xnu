@@ -81,6 +81,8 @@ iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
 
 iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
 iokit/Kernel/IOPlatformIO.cpp				optional iokitcpp
+iokit/Kernel/PearPlatformExpert.cpp			optional iokitcpp
+iokit/Kernel/PearCPU.cpp				optional iokitcpp
 
 iokit/Kernel/IOCPU.cpp					optional iokitcpp
 iokit/Kernel/IOPlatformActions.cpp			optional iokitcpp

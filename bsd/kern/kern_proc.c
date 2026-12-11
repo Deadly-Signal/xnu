@@ -3925,7 +3925,7 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
 			goto out;
 		}
 		CS_GenericBlob* xmlblob = NULL;
-		if (amfi->OSEntitlements_get_xml(osent, &xmlblob)) {
+		if (amfi != NULL && amfi->OSEntitlements_get_xml(osent, &xmlblob)) {
 			start = (void*)xmlblob;
 			length = (size_t)ntohl(xmlblob->length);
 		} else {

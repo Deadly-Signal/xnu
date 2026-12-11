@@ -560,6 +560,22 @@ SECURITY_READ_ONLY_LATE(TrustCacheRuntime_t*) trust_cache_rt = &trust_cache_rt_s
 TrustCacheMutableRuntime_t trust_cache_mut_rt_storage;
 SECURITY_READ_ONLY_LATE(TrustCacheMutableRuntime_t*) trust_cache_mut_rt = &trust_cache_mut_rt_storage;
 
+/*
+ * pearOS: the trust cache logic lives in libTrustCache and its platform glue,
+ * both of which Apple ships in the AMFI and AppleImage4 kexts. pearOS boots a
+ * bare mach_kernel, so on such a build those kext interfaces may never be
+ * registered. A kernel without a signer is not "protected", it simply has no
+ * trust cache provider at all: there is nothing to initialize, nothing to load
+ * from the boot loader and every query legitimately misses. Report that
+ * explicitly instead of dereferencing a NULL interface and panicking during
+ * boot.
+ */
+static bool
+trust_cache_provider_available(void)
+{
+	return img4if != NULL && amfi != NULL;
+}
+
 void
 trust_cache_runtime_init(void)
 {
@@ -579,15 +595,22 @@ trust_cache_runtime_init(void)
 	allow_legacy_caches = true;
 #endif
 
-	/* Image4 interface needs to be available */
-	if (img4if == NULL) {
-		panic("image4 interface not available");
+	if (!trust_cache_provider_available()) {
+		/*
+		 * No Image4 and/or AMFI interface. Leave the runtime zeroed: no
+		 * static, engineering or loadable cache can be present, which is
+		 * exactly what load_static_trust_cache() and the query paths
+		 * expect from a provider-less kernel.
+		 */
+		IOLog("trust cache: no AMFI/Image4 provider in this kernel; "
+		    "trust cache loading disabled\n");
+		bzero(trust_cache_rt, sizeof(*trust_cache_rt));
+		bzero(trust_cache_mut_rt, sizeof(*trust_cache_mut_rt));
+		lck_rw_init(&trust_cache_rt_lock, &trust_cache_lck_grp, 0);
+		return;
 	}
 
-	/* AMFI interface needs to be available */
-	if (amfi == NULL) {
-		panic("amfi interface not available");
-	} else if (amfi->TrustCache.version < 2) {
+	if (amfi->TrustCache.version < 2) {
 		panic("amfi interface is stale: %u", amfi->TrustCache.version);
 	}
 
@@ -742,6 +765,11 @@ xnu_query_trust_cache(
 		return KERN_INVALID_ARGUMENT;
 	}
 
+	/* pearOS: no provider means no cache can ever contain the hash. */
+	if (!trust_cache_provider_available()) {
+		return KERN_NOT_FOUND;
+	}
+
 	/* Lock the runtime as shared */
 	lck_rw_lock_shared(&trust_cache_rt_lock);
 
@@ -772,6 +800,11 @@ xnu_check_trust_cache_runtime_for_uuid(
 	const uint8_t check_uuid[kUUIDSize])
 {
 	kern_return_t ret = KERN_DENIED;
+
+	/* pearOS: no provider means no cache with that UUID is loaded. */
+	if (!trust_cache_provider_available()) {
+		return KERN_NOT_FOUND;
+	}
 
 	/* Lock the runtime as shared */
 	lck_rw_lock_shared(&trust_cache_rt_lock);
@@ -831,6 +864,11 @@ unload_trust_cache(uuid_t uuid)
 
 	/* We want to capture this log even on release kernels */
 	IOLog("attempting to unload trust cache with UUID: %s\n", uuid_string);
+
+	/* pearOS: nothing can be loaded without a provider, so nothing to unload. */
+	if (!trust_cache_provider_available()) {
+		return xnu_unload_trust_cache(uuid);
+	}
 
 	/* Check the entitlement on the calling process */
 	if (IOCurrentTaskHasEntitlement("com.apple.private.unload-trust-cache") == false) {
@@ -902,6 +940,12 @@ load_trust_cache_with_type(
 	size_t img4_payload_len = 0;
 	const uint8_t *img4_manifest = NULL;
 	size_t img4_manifest_len = 0;
+
+	/* pearOS: no signer, so no trust cache can be installed or validated. */
+	if (!trust_cache_provider_available()) {
+		printf("unable to load trust cache (type: %u): no AMFI/Image4 provider\n", type);
+		return KERN_NOT_SUPPORTED;
+	}
 
 	/* img4_object is required */
 	if (!img4_object || (img4_object_len == 0)) {
@@ -1177,6 +1221,16 @@ load_static_trust_cache(void)
 
 	/* Nothing to do when the runtime isn't set */
 	if (trust_cache_rt == NULL) {
+		return;
+	}
+
+	/*
+	 * pearOS: without an AMFI/Image4 provider nothing can validate or
+	 * install a trust cache module, so there is nothing to load even when
+	 * the boot loader did hand one over.
+	 */
+	if (!trust_cache_provider_available()) {
+		printf("no external trust caches loaded (no AMFI/Image4 provider)\n");
 		return;
 	}
 
