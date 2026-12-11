@@ -210,12 +210,33 @@ commpage_allocate(
 	}
 
 	ipc_port_release(handle);
-	/* Make the kernel mapping non-executable. This cannot be done
+	/*
+	 * Make the kernel mapping non-executable. This cannot be done
 	 * at the time of map entry creation as mach_make_memory_entry
 	 * cannot handle disjoint permissions at this time.
+	 *
+	 * pearOS: change this at the pmap level rather than with vm_protect().
+	 * vm_map_protect() drops VM_PROT_WRITE from the protection it passes to
+	 * pmap_protect_options() for every object except the compressor (see
+	 * vm_map.c), expecting a later write fault to be serviced by vm_fault().
+	 * Applied to an already-wired commpage that leaves the page read-only
+	 * until the first write faults.
+	 *
+	 * That window is fatal here. The scheduler and timer paths write
+	 * _COMM_PAGE_APPROX_TIME and the nanotime fields from interrupt context,
+	 * and commpage_populate() runs right after spllo() with interrupts
+	 * enabled; kernel_trap() refuses to call vm_fault() when interrupts were
+	 * masked at trap time, so the first interrupt-context write panics with a
+	 * present-page write fault at commPagePtr32 + _COMM_PAGE_APPROX_TIME.
+	 *
+	 * The kernel mapping is wired and its object is MEMORY_OBJECT_COPY_NONE,
+	 * so there is no copy-on-write soft fault to force. Protecting the pmap
+	 * directly clears only the execute bit and keeps the page writable, while
+	 * leaving the vm_map entry's protection (and therefore the executable
+	 * commpage-text memory entry extracted above) untouched.
 	 */
-	kr = vm_protect(kernel_map, kernel_addr, area_used, FALSE, VM_PROT_READ | VM_PROT_WRITE);
-	assert(kr == KERN_SUCCESS);
+	pmap_protect(kernel_pmap, kernel_addr, kernel_addr + area_used,
+	    VM_PROT_READ | VM_PROT_WRITE);
 
 	return (void*)(intptr_t)kernel_addr;                     // return address in kernel map
 }
