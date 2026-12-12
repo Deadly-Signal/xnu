@@ -139,6 +139,59 @@ void
 tsc_init(void)
 {
 	boolean_t       N_by_2_bus_ratio = FALSE;
+	uint64_t        measured_tsc_freq = EFI_get_frequency("TSCFrequency");
+	uint64_t        measured_bus_freq = EFI_get_frequency("BusFrequency");
+
+	/*
+	 * pearOS: a firmware/hypervisor need not implement the CPUID leaves or
+	 * MSRs the platform branches below rely on, and the reported
+	 * FSBFrequency is often a fixed guess. pearBoot measures the TSC and the
+	 * local APIC timer against the firmware stall service while boot
+	 * services still exist and publishes the results here. Prefer them when
+	 * available so every timer conversion matches the real clocks.
+	 *
+	 * The two clocks are independent: on x86 the bus frequency only drives
+	 * the local APIC timer count, so a platform may provide BusFrequency
+	 * without a usable TSCFrequency, or the other way round.
+	 */
+	if (measured_tsc_freq != 0 && measured_bus_freq != 0) {
+		tscFreq = measured_tsc_freq;
+		busFreq = measured_bus_freq;
+
+		busFCvtt2n = ((1 * Giga) << 32) / busFreq;
+		busFCvtn2t = 0xFFFFFFFFFFFFFFFFULL / busFCvtt2n;
+		tscFCvtt2n = ((1 * Giga) << 32) / tscFreq;
+		tscFCvtn2t = 0xFFFFFFFFFFFFFFFFULL / tscFCvtt2n;
+
+		/*
+		 * The bus ratio is not necessarily an integer: QEMU's APIC timer
+		 * counts nanoseconds while its TSC runs much faster, and rounded
+		 * ratios make every LAPIC deadline drift. Only report a ratio when
+		 * the two clocks really are related by one.
+		 */
+		tscGranularity = tscFreq / busFreq;
+		if (tscGranularity == 0) {
+			tscGranularity = 1;
+		}
+
+		bus2tsc = tmrCvt(busFCvtt2n, tscFCvtn2t);
+
+		kprintf(" TSC: Frequency = %6d.%06dMHz (measured), "
+		    "bus frequency = %6d.%06dMHz, gran = %lld\n",
+		    (uint32_t)(tscFreq / Mega), (uint32_t)(tscFreq % Mega),
+		    (uint32_t)(busFreq / Mega), (uint32_t)(busFreq % Mega),
+		    tscGranularity);
+		return;
+	}
+
+	/*
+	 * Only one of the two clocks was measured. Take the bus frequency for
+	 * the LAPIC timer and fall back to CPUID/MSR detection for the TSC, then
+	 * overwrite the TSC frequency once it is known.
+	 */
+	if (measured_bus_freq != 0) {
+		busFreq = measured_bus_freq;
+	}
 
 	if (cpuid_vmm_present()) {
 		kprintf("VMM vendor %s TSC frequency %u KHz bus frequency %u KHz\n",
@@ -304,6 +357,18 @@ tsc_init(void)
 		/*
 		 * Calculate conversion from BUS to TSC
 		 */
+		bus2tsc = tmrCvt(busFCvtt2n, tscFCvtn2t);
+	}
+
+	/*
+	 * A measured TSC clock is authoritative even if the platform branch above
+	 * could not derive one from CPUID/MSRs: convert it with the same fixed
+	 * point helper instead of the bus-ratio arithmetic.
+	 */
+	if (measured_tsc_freq != 0) {
+		tscFreq = measured_tsc_freq;
+		tscFCvtt2n = ((1 * Giga) << 32) / tscFreq;
+		tscFCvtn2t = 0xFFFFFFFFFFFFFFFFULL / tscFCvtt2n;
 		bus2tsc = tmrCvt(busFCvtt2n, tscFCvtn2t);
 	}
 
