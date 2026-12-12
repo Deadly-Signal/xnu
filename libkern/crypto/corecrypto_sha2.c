@@ -34,34 +34,76 @@
 
 #if defined(CRYPTO_SHA2)
 
+/*
+ * pearOS: a bare mach_kernel has no corecrypto kext, and only that kext calls
+ * register_crypto_functions(), so g_crypto_funcs stays NULL here. SHA-256 is
+ * on the boot path: VM_KERNEL_ADDRHASH() hashes pointers through it, and
+ * mach_vm_region_recurse() reaches that during the first kext start. The
+ * kernel already links the built-in corecrypto digest implementation from
+ * osfmk/corecrypto, so use it until a real provider is registered. This
+ * matches the fallbacks in corecrypto_rand.c.
+ */
+static const struct ccdigest_info *
+pear_sha256_di(void)
+{
+	return g_crypto_funcs ? g_crypto_funcs->ccsha256_di : ccsha256_di();
+}
+
+static const struct ccdigest_info *
+pear_sha512_di(void)
+{
+	return g_crypto_funcs ? g_crypto_funcs->ccsha512_di : ccsha512_di();
+}
+
+static void
+pear_ccdigest_init(const struct ccdigest_info *di, ccdigest_ctx_t ctx)
+{
+	if (g_crypto_funcs) {
+		g_crypto_funcs->ccdigest_init_fn(di, ctx);
+	} else {
+		ccdigest_init(di, ctx);
+	}
+}
+
+static void
+pear_ccdigest_update(const struct ccdigest_info *di, ccdigest_ctx_t ctx,
+    size_t len, const void *data)
+{
+	if (g_crypto_funcs) {
+		g_crypto_funcs->ccdigest_update_fn(di, ctx, len, data);
+	} else {
+		ccdigest_update(di, ctx, len, data);
+	}
+}
+
 void
 SHA256_Init(SHA256_CTX *ctx)
 {
 	const struct ccdigest_info *di;
-	di = g_crypto_funcs->ccsha256_di;
+	di = pear_sha256_di();
 
 	/* Make sure the context size for the digest info fits in the one we have */
 	if (ccdigest_di_size(di) > sizeof(SHA256_CTX)) {
 		panic("%s: inconsistent size for SHA256 context", __FUNCTION__);
 	}
 
-	g_crypto_funcs->ccdigest_init_fn(di, ctx->ctx);
+	pear_ccdigest_init(di, ctx->ctx);
 }
 
 void
 SHA256_Update(SHA256_CTX *ctx, const void *data, size_t len)
 {
 	const struct ccdigest_info *di;
-	di = g_crypto_funcs->ccsha256_di;
+	di = pear_sha256_di();
 
-	g_crypto_funcs->ccdigest_update_fn(di, ctx->ctx, len, data);
+	pear_ccdigest_update(di, ctx->ctx, len, data);
 }
 
 void
 SHA256_Final(void *digest, SHA256_CTX *ctx)
 {
 	const struct ccdigest_info *di;
-	di = g_crypto_funcs->ccsha256_di;
+	di = pear_sha256_di();
 
 	ccdigest_final(di, ctx->ctx, digest);
 }
@@ -103,30 +145,30 @@ void
 SHA512_Init(SHA512_CTX *ctx)
 {
 	const struct ccdigest_info *di;
-	di = g_crypto_funcs->ccsha512_di;
+	di = pear_sha512_di();
 
 	/* Make sure the context size for the digest info fits in the one we have */
 	if (ccdigest_di_size(di) > sizeof(SHA512_CTX)) {
 		panic("%s: inconsistent size for SHA512 context", __FUNCTION__);
 	}
 
-	g_crypto_funcs->ccdigest_init_fn(di, ctx->ctx);
+	pear_ccdigest_init(di, ctx->ctx);
 }
 
 void
 SHA512_Update(SHA512_CTX *ctx, const void *data, size_t len)
 {
 	const struct ccdigest_info *di;
-	di = g_crypto_funcs->ccsha512_di;
+	di = pear_sha512_di();
 
-	g_crypto_funcs->ccdigest_update_fn(di, ctx->ctx, len, data);
+	pear_ccdigest_update(di, ctx->ctx, len, data);
 }
 
 void
 SHA512_Final(void *digest, SHA512_CTX *ctx)
 {
 	const struct ccdigest_info *di;
-	di = g_crypto_funcs->ccsha512_di;
+	di = pear_sha512_di();
 
 	ccdigest_final(di, ctx->ctx, digest);
 }

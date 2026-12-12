@@ -470,6 +470,12 @@ private:
 	static OSKext * allocAndInitFakeKext(
 		kmod_info_t *kmod_info);
 
+#if CONFIG_KXLD
+	/* pearOS: describe com.apple.kpi.* from the running kernel when there is
+	 * no boot kernel collection to supply them. */
+	static void createKernelComponentKexts(void);
+#endif
+
 /* Mkexts.
  */
 #if CONFIG_KXLD

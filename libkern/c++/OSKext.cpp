@@ -961,6 +961,578 @@ OSKext::allocAndInitFakeKext(kmod_info_t *kmod_info)
 	return fakeKext;
 }
 
+#if CONFIG_KXLD
+/*********************************************************************
+* pearOS: kernel component pseudo-kexts for a bare mach_kernel.
+*
+* On macOS these come from the boot kernel collection's __PRELINK_INFO, which
+* describes com.apple.kpi.* alongside the kernel. A bare kernel has no KC, so
+* none of them exist and no 64-bit kext can ever resolve its libraries:
+* resolveDependencies() requires a com.apple.kpi.* entry in OSBundleLibraries,
+* and loadExecutable() links against the kernel component's interface target.
+*
+* The kernel build already embeds everything those components need in
+* __LINKINFO,__symbolsets (LDFLAGS_KERNEL_ONLY in makedefs/MakeInc.def): the
+* authoritative per-component identifier, versions and export list. Parse that
+* plist and manufacture one KXLD interface Mach-O per component. KXLD only
+* reads an interface's symbol table - export_symbols_through_interface() looks
+* every undefined/indirect name up in the running kernel's own symtab - so the
+* interface carries no code, only names.
+*
+* The components are created only when there is no fileset KC, so a real
+* collection's components (with their own executables and UUIDs) are never
+* shadowed.
+*********************************************************************/
+
+/* Keys of the kernel's __LINKINFO,__symbolsets plist. It is produced by
+ * xnu/config/generate_combined_symbolsets_plist.sh. */
+static const char sPearSymbolsSetsKey[]             = "SymbolsSets";
+static const char sPearSymbolsKey[]                 = "Symbols";
+static const char sPearSymbolNameKey[]              = "SymbolName";
+static const char sPearSymbolPrefixKey[]            = "SymbolPrefix";
+static const char sPearSymbolAliasTargetKey[]       = "AliasTarget";
+
+/* Used only when the kernel has no __symbolsets section: the components still
+ * have to exist so dependencies resolve. Without an interface KXLD falls back
+ * to exporting the kernel's whole global symbol table, so kexts can still
+ * link; it just loses the per-component restriction. */
+static const char * const sPearKernelComponentIdentifiers[] = {
+	"com.apple.kpi.bsd",
+	"com.apple.kpi.dsep",
+	"com.apple.kpi.iokit",
+	"com.apple.kpi.kasan",
+	"com.apple.kpi.kcov",
+	"com.apple.kpi.libkern",
+	"com.apple.kpi.mach",
+	"com.apple.kpi.private",
+	"com.apple.kpi.unsupported",
+	NULL
+};
+
+/* OSKextParseVersionString() accepts at most four digits per version field.
+ * Modern kernel versions are five digits (12377), so parsing them directly
+ * fails and OSKext keeps version at -1, which disables every check in
+ * isCompatibleWithVersion() and makes kernel-component dependencies
+ * unresolvable - exactly what a 64-bit kext must declare.
+ *
+ * Fold the major down to the parser's width and keep only the major: 12377
+ * becomes 12.377. Ordering between kernels is preserved, and the value stays
+ * above the 7.0/8.0 compatible versions real kexts request. This is a
+ * compatibility token only; the kernel still reports its identity through
+ * osrelease. */
+static OSKextVersion
+OSKextVersionForKernelComponent(const char *versionString)
+{
+	OSKextVersion version = OSKextParseVersionString(versionString);
+	char folded[32];
+	unsigned long major = 0;
+
+	if (version >= 0 || !versionString) {
+		return version;
+	}
+
+	for (const char *digit = versionString;
+	    *digit >= '0' && *digit <= '9'; digit++) {
+		major = major * 10 + (unsigned long)(*digit - '0');
+		if (major > 999999) {
+			major = 999999;
+			break;
+		}
+	}
+
+	snprintf(folded, sizeof(folded), "%lu.%03lu",
+	    (unsigned long)(major / 1000), (unsigned long)(major % 1000));
+	return OSKextParseVersionString(folded);
+}
+
+/*********************************************************************
+* Build the KXLD interface image for one kernel component.
+*
+* The layout mirrors xnu/SETUP/kextsymboltool/kextsymboltool.c, which is what
+* the kernel build would otherwise feed KXLD: an MH_KEXT_BUNDLE with one empty
+* __LINKEDIT segment, LC_SYMTAB and LC_UUID. Every export is an nlist_64 with
+* N_UNDF|N_EXT, or N_INDR|N_EXT for an alias whose n_value is the string table
+* offset of the target name. The string table starts with four zero bytes.
+*********************************************************************/
+
+/* Called for every name an interface should export. */
+typedef void (*PearInterfaceSymbolVisitor)(void *context, const char *name,
+    const char *alias, boolean_t obsolete);
+
+/* Walk the running kernel's symbol table and visit every exported name that
+ * starts with prefix. __symbolsets describes the wildcard exports this way,
+ * but KXLD needs concrete names, so expand them here. */
+static void
+pearVisitKernelSymbolsWithPrefix(const char *prefix,
+    PearInterfaceSymbolVisitor visitor, void *context)
+{
+#if defined(__LP64__)
+	kernel_segment_command_t *linkedit = NULL;
+	struct symtab_command *symtab = NULL;
+	const kernel_nlist_t *syms = NULL;
+	const char *strtab = NULL;
+	const char *linkeditBase = NULL;
+	size_t prefixLen = strlen(prefix);
+	u_int i = 0;
+
+	linkedit = getsegbyname(SEG_LINKEDIT);
+	symtab = (struct symtab_command *)getcommandfromheader(
+	    &_mh_execute_header, LC_SYMTAB);
+	if (!linkedit || !symtab || !symtab->nsyms) {
+		return;
+	}
+
+	/* The running kernel's load commands are already slid, so its segment
+	 * addresses are runtime addresses while symoff/stroff stay file offsets. */
+	linkeditBase = (const char *)(uintptr_t)linkedit->vmaddr -
+	    linkedit->fileoff;
+	syms = (const kernel_nlist_t *)(linkeditBase + symtab->symoff);
+	strtab = linkeditBase + symtab->stroff;
+
+	for (i = 0; i < symtab->nsyms; i++) {
+		const kernel_nlist_t *sym = &syms[i];
+		const char *name = NULL;
+		u_char type = 0;
+
+		if (sym->n_type & N_STAB) {
+			continue;
+		}
+		if ((sym->n_type & N_EXT) == 0 || sym->n_un.n_strx == 0 ||
+		    sym->n_un.n_strx >= symtab->strsize) {
+			continue;
+		}
+
+		/* Only defined symbols can satisfy an interface. */
+		type = sym->n_type & N_TYPE;
+		if (type != N_SECT && type != N_ABS) {
+			continue;
+		}
+
+		name = strtab + sym->n_un.n_strx;
+		if (strncmp(name, prefix, prefixLen) != 0) {
+			continue;
+		}
+		visitor(context, name, NULL, FALSE);
+	}
+#else
+	(void)prefix;
+	(void)visitor;
+	(void)context;
+#endif /* __LP64__ */
+}
+
+/* Visit every export described by one component's Symbols array. */
+static void
+pearVisitInterfaceSymbols(OSArray *symbols,
+    PearInterfaceSymbolVisitor visitor, void *context)
+{
+	OSSharedPtr<OSCollectionIterator> iterator;
+	OSDictionary *entry = NULL;
+	OSString *name = NULL;
+	OSString *alias = NULL;
+	OSString *prefix = NULL;
+
+	if (!symbols) {
+		return;
+	}
+	iterator = OSCollectionIterator::withCollection(symbols);
+	if (!iterator) {
+		return;
+	}
+
+	while ((entry = OSDynamicCast(OSDictionary, iterator->getNextObject()))) {
+		name = OSDynamicCast(OSString,
+		    entry->getObject(sPearSymbolNameKey));
+		if (name) {
+			alias = OSDynamicCast(OSString,
+			    entry->getObject(sPearSymbolAliasTargetKey));
+			visitor(context, name->getCStringNoCopy(),
+			    alias ? alias->getCStringNoCopy() : NULL, FALSE);
+			continue;
+		}
+
+		prefix = OSDynamicCast(OSString,
+		    entry->getObject(sPearSymbolPrefixKey));
+		if (prefix) {
+			pearVisitKernelSymbolsWithPrefix(prefix->getCStringNoCopy(),
+			    visitor, context);
+		}
+	}
+}
+
+/* First pass: how many nlists and how large a string table we need. */
+struct PearInterfaceCount {
+	u_int     nsyms;
+	u_long    strsize;      /* includes the leading 4 zero bytes */
+};
+
+static void
+pearInterfaceCountSymbol(void *context, const char *name, const char *alias,
+    boolean_t obsolete __unused)
+{
+	PearInterfaceCount *count = (PearInterfaceCount *)context;
+
+	count->nsyms++;
+	count->strsize += strlen(name) + 1;
+	if (alias) {
+		count->strsize += strlen(alias) + 1;
+	}
+}
+
+/* Second pass: fill the nlist and string tables. */
+struct PearInterfaceWriter {
+	struct nlist_64 *syms;
+	char            *strtab;
+	u_long           strx;
+	u_int            index;
+};
+
+static void
+pearInterfaceWriteSymbol(void *context, const char *name, const char *alias,
+    boolean_t obsolete __unused)
+{
+	PearInterfaceWriter *writer = (PearInterfaceWriter *)context;
+	struct nlist_64 *nlist = &writer->syms[writer->index++];
+	size_t nameLen = strlen(name);
+
+	bzero(nlist, sizeof(*nlist));
+	nlist->n_type = N_UNDF | N_EXT;
+	nlist->n_un.n_strx = (uint32_t)writer->strx;
+	memcpy(writer->strtab + writer->strx, name, nameLen + 1);
+	writer->strx += nameLen + 1;
+
+	if (alias) {
+		size_t aliasLen = strlen(alias);
+
+		nlist->n_type = N_INDR | N_EXT;
+		nlist->n_value = writer->strx;
+		memcpy(writer->strtab + writer->strx, alias, aliasLen + 1);
+		writer->strx += aliasLen + 1;
+	}
+}
+
+/* Interface UUIDs are bookkeeping only. Derive a stable one from the bundle
+ * identifier so boot is reproducible. */
+static void
+pearMakeInterfaceUUID(const char *identifier, uuid_t interfaceUUID)
+{
+	uint64_t first = 0xcbf29ce484222325ULL;       /* FNV-1a offset basis */
+	uint64_t second = 0x84222325cbf29ce4ULL;
+	const unsigned char *cursor = (const unsigned char *)identifier;
+
+	while (*cursor) {
+		first = (first ^ *cursor) * 0x100000001b3ULL;   /* FNV prime */
+		second = (second + *cursor) * 0x9e3779b97f4a7c15ULL;
+		cursor++;
+	}
+
+	memcpy(&interfaceUUID[0], &first, sizeof(first));
+	memcpy(&interfaceUUID[8], &second, sizeof(second));
+	interfaceUUID[6] = (interfaceUUID[6] & 0x0f) | 0x40;  /* version 4 */
+	interfaceUUID[8] = (interfaceUUID[8] & 0x3f) | 0x80;  /* RFC 4122 */
+}
+
+static OSSharedPtr<OSData>
+pearCreateKernelComponentInterface(const char *identifier, OSArray *symbols,
+    uuid_t interfaceUUID)
+{
+	PearInterfaceCount count = { 0, sizeof(uint32_t) };
+	PearInterfaceWriter writer;
+	OSSharedPtr<OSData> interfaceData;
+	struct mach_header_64 *header = NULL;
+	struct segment_command_64 *linkedit = NULL;
+	struct symtab_command *symtab = NULL;
+	struct uuid_command *uuidCommand = NULL;
+	u_char *buffer = NULL;
+	u_long headerSize = 0;
+	u_long symoff = 0;
+	u_long symsize = 0;
+	u_long stroff = 0;
+	u_long strsize = 0;
+	u_long totalSize = 0;
+
+	pearVisitInterfaceSymbols(symbols, pearInterfaceCountSymbol, &count);
+
+	strsize = (count.strsize + 3) & ~(u_long)3;
+	symsize = (u_long)count.nsyms * sizeof(struct nlist_64);
+	headerSize = sizeof(*header) + sizeof(*linkedit) + sizeof(*symtab) +
+	    sizeof(*uuidCommand);
+	symoff = round_page(headerSize);
+	stroff = symoff + symsize;
+	totalSize = stroff + strsize;
+
+	if (totalSize > UINT_MAX) {
+		return NULL;
+	}
+
+	buffer = (u_char *)kalloc_data(totalSize, Z_WAITOK_ZERO);
+	if (!buffer) {
+		return NULL;
+	}
+
+	header = (struct mach_header_64 *)buffer;
+	header->magic = MH_MAGIC_64;
+	header->cputype = _mh_execute_header.cputype;
+	header->cpusubtype = _mh_execute_header.cpusubtype;
+	header->filetype = MH_KEXT_BUNDLE;
+	header->ncmds = 3;
+	header->sizeofcmds = (uint32_t)(headerSize - sizeof(*header));
+	header->flags = MH_INCRLINK;
+
+	linkedit = (struct segment_command_64 *)(buffer + sizeof(*header));
+	linkedit->cmd = LC_SEGMENT_64;
+	linkedit->cmdsize = sizeof(*linkedit);
+	strlcpy(linkedit->segname, SEG_LINKEDIT, sizeof(linkedit->segname));
+	linkedit->vmaddr = 0;
+	linkedit->vmsize = symsize + strsize;
+	linkedit->fileoff = symoff;
+	linkedit->filesize = symsize + strsize;
+	linkedit->maxprot = VM_PROT_READ;
+	linkedit->initprot = VM_PROT_READ;
+	linkedit->nsects = 0;
+	linkedit->flags = SG_NORELOC;
+
+	symtab = (struct symtab_command *)((u_char *)linkedit +
+	    sizeof(*linkedit));
+	symtab->cmd = LC_SYMTAB;
+	symtab->cmdsize = sizeof(*symtab);
+	symtab->symoff = (uint32_t)symoff;
+	symtab->nsyms = count.nsyms;
+	symtab->stroff = (uint32_t)stroff;
+	symtab->strsize = (uint32_t)strsize;
+
+	uuidCommand = (struct uuid_command *)((u_char *)symtab +
+	    sizeof(*symtab));
+	uuidCommand->cmd = LC_UUID;
+	uuidCommand->cmdsize = sizeof(*uuidCommand);
+	pearMakeInterfaceUUID(identifier, interfaceUUID);
+	memcpy(uuidCommand->uuid, interfaceUUID, sizeof(uuidCommand->uuid));
+
+	writer.syms = (struct nlist_64 *)(buffer + symoff);
+	writer.strtab = (char *)(buffer + stroff);
+	writer.strx = sizeof(uint32_t);
+	writer.index = 0;
+	pearVisitInterfaceSymbols(symbols, pearInterfaceWriteSymbol, &writer);
+	if (writer.index != count.nsyms || writer.strx > strsize) {
+		kfree_data(buffer, totalSize);
+		return NULL;
+	}
+
+	interfaceData = OSData::withBytes(buffer, (unsigned int)totalSize);
+	kfree_data(buffer, totalSize);
+
+	return interfaceData;
+}
+
+/* static */
+void
+OSKext::createKernelComponentKexts(void)
+{
+	kernel_section_t *section = NULL;
+	char *xmlBuffer = NULL;
+	OSSharedPtr<OSString> errorString;
+	OSSharedPtr<OSObject> parsedXML;
+	OSDictionary *symbolSets = NULL;
+	OSArray *components = NULL;
+	OSSharedPtr<OSArray> fallbackComponents;
+	u_int numComponents = 0;
+	u_int i = 0;
+
+	/* __symbolsets is the authoritative component list. It is linked into
+	 * the kernel by LDFLAGS_KERNEL_ONLY, so a normal build always has it. */
+	section = getsectbyname("__LINKINFO", "__symbolsets");
+	if (section && section->addr && section->size) {
+		xmlBuffer = (char *)kalloc_data(section->size + 1,
+		    Z_WAITOK_ZERO);
+		if (xmlBuffer) {
+			memcpy(xmlBuffer, (const void *)(uintptr_t)section->addr,
+			    section->size);
+			/* The size-based entry point requires the last byte of the
+			 * range it is given to be NUL: pass the terminator we added
+			 * (section->size + 1), not just the section length. */
+			parsedXML = OSUnserializeXML(xmlBuffer, section->size + 1,
+			    errorString);
+			kfree_data(xmlBuffer, section->size + 1);
+
+			if (parsedXML) {
+				symbolSets = OSDynamicCast(OSDictionary,
+				    parsedXML.get());
+			}
+			if (!symbolSets) {
+				OSKextLog(NULL,
+				    kOSKextLogErrorLevel | kOSKextLogGeneralFlag,
+				    "Can't parse kernel symbol sets: %s.",
+				    errorString ? errorString->getCStringNoCopy() :
+				    "not a dictionary");
+			}
+		}
+	}
+
+	if (symbolSets) {
+		components = OSDynamicCast(OSArray,
+		    symbolSets->getObject(sPearSymbolsSetsKey));
+	}
+
+	/* Without the section, keep the components (dependencies resolve) and
+	 * let KXLD use its whole-symtab fallback. Use osrelease for both
+	 * versions, folded the same way as a real component. */
+	if (!components) {
+		fallbackComponents = OSArray::withCapacity(9);
+		for (const char * const *identifier =
+		    sPearKernelComponentIdentifiers; *identifier; identifier++) {
+			OSSharedPtr<OSDictionary> entry;
+			OSSharedPtr<OSString> identifierString;
+			OSSharedPtr<OSString> versionString;
+
+			if (!fallbackComponents) {
+				break;
+			}
+			entry = OSDictionary::withCapacity(3);
+			identifierString = OSString::withCString(*identifier);
+			versionString = OSString::withCStringNoCopy(osrelease);
+			if (!entry || !identifierString || !versionString) {
+				continue;
+			}
+			entry->setObject(kCFBundleIdentifierKey,
+			    identifierString.get());
+			entry->setObject(kCFBundleVersionKey, versionString.get());
+			entry->setObject(kOSBundleCompatibleVersionKey,
+			    versionString.get());
+			fallbackComponents->setObject(entry.get());
+		}
+		components = fallbackComponents.get();
+	}
+
+	numComponents = components ? components->getCount() : 0;
+
+	for (i = 0; i < numComponents; i++) {
+		OSDictionary *entry = OSDynamicCast(OSDictionary,
+		    components->getObject(i));
+		OSString *identifierString = NULL;
+		OSString *versionString = NULL;
+		OSString *compatibleVersionString = NULL;
+		OSArray *symbols = NULL;
+		OSSharedPtr<OSData> interfaceData;
+		OSSharedPtr<OSData> interfaceUUIDData;
+		u_char interfaceUUID[16];
+		const char *identifier = NULL;
+		const char *versionCString = NULL;
+		const char *compatibleVersionCString = NULL;
+		OSKext *component = NULL;
+
+		if (!entry) {
+			continue;
+		}
+		identifierString = OSDynamicCast(OSString,
+		    entry->getObject(kCFBundleIdentifierKey));
+		if (!identifierString) {
+			continue;
+		}
+		identifier = identifierString->getCStringNoCopy();
+		versionString = OSDynamicCast(OSString,
+		    entry->getObject(kCFBundleVersionKey));
+		compatibleVersionString = OSDynamicCast(OSString,
+		    entry->getObject(kOSBundleCompatibleVersionKey));
+		versionCString = versionString ? versionString->getCStringNoCopy() :
+		    osrelease;
+		compatibleVersionCString = compatibleVersionString ?
+		    compatibleVersionString->getCStringNoCopy() : versionCString;
+
+		/* Every component that has a Symbols array gets its own interface.
+		 * Without one (the fallback above) linkedExecutable stays NULL and
+		 * KXLD falls back to the kernel's whole global symbol table. */
+		symbols = OSDynamicCast(OSArray, entry->getObject(sPearSymbolsKey));
+		if (symbols) {
+			interfaceData = pearCreateKernelComponentInterface(identifier,
+			    symbols, interfaceUUID);
+			if (!interfaceData) {
+				OSKextLog(NULL,
+				    kOSKextLogErrorLevel | kOSKextLogGeneralFlag,
+				    "Can't build the interface for kernel component %s.",
+				    identifier);
+				continue;
+			}
+			interfaceUUIDData = OSData::withBytes(interfaceUUID,
+			    sizeof(interfaceUUID));
+		}
+
+		/* Mirror allocAndInitFakeKext(), but keyed by identifier: the
+		 * component has no executable of its own, so its interface (built
+		 * above) is what KXLD links against. */
+		component = new OSKext;
+		if (!component) {
+			OSKextLog(NULL, kOSKextLogErrorLevel | kOSKextLogGeneralFlag,
+			    "Can't allocate kernel component %s.", identifier);
+			continue;
+		}
+
+		component->loadTag = sNextLoadTag++;
+		component->bundleID = OSSymbol::withCString(identifier);
+		if (!component->bundleID) {
+			component->release();
+			continue;
+		}
+		component->version = OSKextVersionForKernelComponent(versionCString);
+		component->compatibleVersion =
+		    OSKextVersionForKernelComponent(compatibleVersionCString);
+		/* The component's interface, not the kernel executable, is what
+		 * KXLD links kexts against: it lists this component's exports. */
+		if (interfaceData) {
+			component->linkedExecutable = interfaceData;
+			component->interfaceUUID = interfaceUUIDData;
+		}
+
+		component->flags.hasAllDependencies = 1;
+		component->flags.kernelComponent = 1;
+		component->flags.interface = 1;
+		component->flags.prelinked = 0;
+		component->flags.loaded = 1;
+		component->flags.started = 1;
+
+		component->infoDict = OSDictionary::withCapacity(5);
+		if (!component->infoDict) {
+			component->release();
+			continue;
+		}
+		component->infoDict->setObject(kCFBundleIdentifierKey,
+		    component->bundleID.get());
+		component->infoDict->setObject(kOSKernelResourceKey, kOSBooleanTrue);
+		if (versionString) {
+			component->infoDict->setObject(kCFBundleVersionKey,
+			    versionString);
+		}
+		if (compatibleVersionString) {
+			component->infoDict->setObject(kOSBundleCompatibleVersionKey,
+			    compatibleVersionString);
+		}
+		component->infoDict->setObject(kCFBundleNameKey,
+		    component->bundleID.get());
+
+		/* A loaded kext's dependency table holds a kmod_reference to each
+		 * library's kmod_info. An interface kext never runs loadExecutable()
+		 * - which is what allocates one for interfaces - so do it here.
+		 * OSKext::free() releases it again (isInterface() && kmod_info). */
+		component->kmod_info = kalloc_type(kmod_info_t,
+		    (zalloc_flags_t)(Z_WAITOK | Z_ZERO));
+		if (!component->kmod_info) {
+			component->release();
+			continue;
+		}
+		component->kmod_info->info_version = KMOD_INFO_VERSION;
+		component->kmod_info->id = component->loadTag;
+		component->kmod_info->reference_count = 0;
+		strlcpy(component->kmod_info->name, identifier,
+		    sizeof(component->kmod_info->name));
+		strlcpy(component->kmod_info->version, versionCString,
+		    sizeof(component->kmod_info->version));
+
+		sKextsByID->setObject(component->bundleID.get(), component);
+		sLoadedKexts->setObject(component);
+		component->release();
+	}
+}
+#endif /* CONFIG_KXLD */
+
 /* static */
 void
 OSKext::initialize(void)
@@ -1086,6 +1658,19 @@ OSKext::initialize(void)
 	// XXX: better way with OSSharedPtr?
 	// sKernelKext remains a valid pointer even after the decref
 	sKernelKext->release();
+
+#if CONFIG_KXLD
+	/* pearOS: without a boot KC there is no __PRELINK_INFO to describe the
+	 * kernel components, so synthesise them from the running kernel. */
+	{
+		kc_format_t kc_format = KCFormatDynamic;
+		if (!PE_get_primary_kc_format(&kc_format) ||
+		    kc_format != KCFormatFileset) {
+			createKernelComponentKexts();
+		}
+	}
+#endif /* CONFIG_KXLD */
+
 #if CONFIG_SPTM
 	SPTMKext->release();
 	TXMKext->release();
@@ -7247,13 +7832,22 @@ OSKext::loadExecutable()
 	}
 
 	/* <rdar://problem/21444003> all callers must be entitled */
-	if (FALSE == IOCurrentTaskHasEntitlement(kOSKextCollectionManagementEntitlement)) {
-		OSKextLog(this,
-		    kOSKextLogErrorLevel | kOSKextLogLoadFlag,
-		    "Not entitled to link kext '%s'",
-		    getIdentifierCString());
-		result = kOSKextReturnNotPrivileged;
-		goto finish;
+	/* pearOS: the entitlement gates user-space requests to link a kext. The
+	 * kernel itself has no user credentials and, with no AMFI provider, no
+	 * task can ever hold this entitlement - which would make every
+	 * booter-provided kext, and therefore KXLD, unusable. Require it only
+	 * when a task actually made the request. */
+	if (current_task() != kernel_task) {
+		if (FALSE == IOCurrentTaskHasEntitlement(
+			    kOSKextCollectionManagementEntitlement)) {
+			OSKextLog(this,
+			    kOSKextLogErrorLevel |
+			    kOSKextLogLoadFlag,
+			    "Not entitled to link kext '%s'",
+			    getIdentifierCString());
+			result = kOSKextReturnNotPrivileged;
+			goto finish;
+		}
 	}
 
 	theExecutable = getExecutable();
