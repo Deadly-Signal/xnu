@@ -62,7 +62,7 @@ PearCPU::start(IOService *provider)
 }
 
 void
-PearCPU::initCPU(bool boot)
+PearCPU::initCPU(bool)
 {
 	/*
 	 * Runs on the CPU that is being started, through PE_cpu_machine_init().
@@ -70,9 +70,6 @@ PearCPU::initCPU(bool boot)
 	 * only the IOKit-visible state changes here.
 	 */
 	setCPUState(kIOCPUStateRunning);
-
-	IOLog("PearCPU: cpu %u initialized%s\n", getCPUNumber(),
-	    boot ? " (boot)" : "");
 }
 
 void
@@ -224,6 +221,15 @@ PearCPU::startAllCPUs(IOService *platform_nub)
 		 */
 		cpus[i]->setCPUNumber(ml_get_cpuid(apic_ids[i]));
 	}
+
+	/*
+	 * ml_processor_register() normally reports completion when the last
+	 * logical CPU number is started. Topology sorting can leave that
+	 * implementation detail out of step with our firmware-ordered start
+	 * loop, so report once more here after every CPU has been attempted.
+	 * The machine layer makes this callback idempotent.
+	 */
+	ml_cpu_init_completed();
 
 	platform_nub->cpusRunning();
 	IOService::publishResource(gIOAllCPUInitializedKey, kOSBooleanTrue);

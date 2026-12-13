@@ -674,6 +674,36 @@ ml_processor_register(
 
 
 /*
+ * In the normal Apple boot path, CPU topology is complete before the kernel
+ * seals __DATA_CONST. pearOS discovers and registers its secondary IOCPU
+ * objects later, while bringing up the platform expert. Keep the existing
+ * lockdown request, but defer the x86 const protection until both events have
+ * happened; processor topology contains SECURITY_READ_ONLY_LATE state.
+ */
+#define X86_DATA_CONST_LOCKDOWN_REQUESTED 0x1
+#define X86_CPU_INIT_COMPLETED            0x2
+#define X86_DATA_CONST_PROTECTED          0x4
+#define X86_CPU_INIT_COMPLETION_STARTED   0x8
+static uint32_t x86_data_const_lockdown_state;
+
+static void
+x86_64_maybe_protect_data_const(void)
+{
+	uint32_t state = os_atomic_load(&x86_data_const_lockdown_state, relaxed);
+
+	while ((state & (X86_DATA_CONST_LOCKDOWN_REQUESTED | X86_CPU_INIT_COMPLETED)) ==
+	    (X86_DATA_CONST_LOCKDOWN_REQUESTED | X86_CPU_INIT_COMPLETED) &&
+	    (state & X86_DATA_CONST_PROTECTED) == 0) {
+		if (os_atomic_cmpxchg(&x86_data_const_lockdown_state, state,
+		    state | X86_DATA_CONST_PROTECTED, acq_rel)) {
+			x86_64_protect_data_const();
+			return;
+		}
+		state = os_atomic_load(&x86_data_const_lockdown_state, relaxed);
+	}
+}
+
+/*
  * This is called when all of the ml_processor_info_t structures have been
  * initialized and all the processors have been started through processor_start().
  *
@@ -682,7 +712,23 @@ ml_processor_register(
 void
 ml_cpu_init_completed(void)
 {
-	sched_cpu_init_completed();
+	uint32_t state = os_atomic_load(&x86_data_const_lockdown_state, relaxed);
+
+	/*
+	 * The generic x86 registration path and PearCPU both report completion.
+	 * Make the scheduler callback idempotent so either path can safely win.
+	 */
+	while ((state & X86_CPU_INIT_COMPLETION_STARTED) == 0) {
+		if (os_atomic_cmpxchg(&x86_data_const_lockdown_state, state,
+		    state | X86_CPU_INIT_COMPLETION_STARTED, acq_rel)) {
+			sched_cpu_init_completed();
+			os_atomic_or(&x86_data_const_lockdown_state,
+			    X86_CPU_INIT_COMPLETED, release);
+			break;
+		}
+		state = os_atomic_load(&x86_data_const_lockdown_state, relaxed);
+	}
+	x86_64_maybe_protect_data_const();
 }
 
 
@@ -1367,7 +1413,16 @@ ml_get_booter_memory_size(void)
 void
 machine_lockdown(void)
 {
-	x86_64_protect_data_const();
+	/*
+	 * The CPU provider may still add processors after the generic startup
+	 * lockdown point. Its topology bookkeeping is SECURITY_READ_ONLY_LATE
+	 * data, so sealing __DATA_CONST here would fault while registering CPU 1.
+	 * Preserve the lockdown boundary and apply it as soon as CPU setup is
+	 * complete. The atomic state handles either event arriving first.
+	 */
+	os_atomic_or(&x86_data_const_lockdown_state,
+	    X86_DATA_CONST_LOCKDOWN_REQUESTED, release);
+	x86_64_maybe_protect_data_const();
 }
 
 void
