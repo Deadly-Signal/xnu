@@ -380,11 +380,15 @@ void fixedSciWorker(void *context, wait_result_t)
 {
 	auto *sci = static_cast<FixedSci *>(context);
 	bool runtime = sci->aml && pear_aml_start();
-	if (runtime) {
-		startGpes(*sci);
-		IOLog("PearAML: runtime ready, %u active GPE bytes\n", sci->byteCount);
-	}
+	bool started = false;
 	for (;;) {
+		// Keep latched hotplug bits pending until PCI can resolve bridge
+		// paths and publish nubs. Fixed events remain live during startup.
+		if (runtime && !started && __atomic_load_n(&pciEvent, __ATOMIC_ACQUIRE)) {
+			startGpes(*sci);
+			started = true;
+			IOLog("PearAML: runtime ready, %u active GPE bytes\n", sci->byteCount);
+		}
 		IOReturn result = intxOperation("PearWaitINTx", sci, &sci->vector, nullptr, &sci->sequence);
 		uint32_t count = __atomic_exchange_n(&sci->pending, 0, __ATOMIC_ACQ_REL);
 		if (count) IOLog("PearACPI: fixed SCI power-button event (%u)\n", count);
@@ -517,6 +521,12 @@ IOReturn
 PearPlatformExpert::callPlatformFunction(const char *name, bool wait, void *owner,
     void *vectorArg, void *addressArg, void *sequenceArg)
 {
+	if (name && !strcmp(name, "PearRegisterPCIHotplug")) {
+		if (!owner) return kIOReturnBadArgument;
+		PearPciEvent empty = nullptr;
+		return __atomic_compare_exchange_n(&pciEvent, &empty, reinterpret_cast<PearPciEvent>(owner),
+		    false, __ATOMIC_RELEASE, __ATOMIC_RELAXED) ? kIOReturnSuccess : kIOReturnBusy;
+	}
 	if (name && (!strcmp(name, "PearAllocateINTx") || !strcmp(name, "PearAllocateFilterINTx") ||
 	    !strcmp(name, "PearReleaseINTx") || !strcmp(name, "PearWaitINTx")))
 		return intxOperation(name, owner, vectorArg, addressArg, sequenceArg);

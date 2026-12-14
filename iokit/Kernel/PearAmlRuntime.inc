@@ -11,6 +11,17 @@ void pear_aml_log(const char *, size_t);
 uint64_t pear_aml_time(void);
 void pear_aml_delay(uint32_t);
 bool pear_aml_port(uint16_t, unsigned, bool, uint32_t *);
+uint32_t pear_aml_pci(unsigned, uint16_t, uint8_t, uint8_t, uint8_t);
+
+// The PCI provider is a non-unloadable booter kext. Publish its callback
+// once, after the initial scan, and invoke it only from the SCI worker.
+using PearPciEvent = uint32_t (*)(unsigned, uint16_t, uint8_t, uint8_t, uint8_t);
+static PearPciEvent pciEvent;
+uint32_t pear_aml_pci(unsigned op, uint16_t seg, uint8_t bus, uint8_t dev, uint8_t fn)
+{
+	auto handler = __atomic_load_n(&pciEvent, __ATOMIC_ACQUIRE);
+	return handler ? handler(op, seg, bus, dev, fn) : UINT32_MAX;
+}
 
 void *pear_aml_alloc(size_t size, size_t align)
 {
@@ -35,10 +46,11 @@ void pear_aml_delay(uint32_t us)
 }
 
 // The q35 ACPI PCI-hotplug controller has 32-bit registers. Permit status
-// reads and bus selection only; ejection requires driver quiescence first.
+// reads and bus selection. Rust additionally gates the eject register on
+// driver quiescence, the selected bridge and the exact single-slot mask.
 bool pear_aml_port(uint16_t port, unsigned width, bool write, uint32_t *value)
 {
-	if (width != 4 || (write ? port != 0xcd0 : (port != 0xcc0 && port != 0xcc4))) {
+	if (width != 4 || (write ? (port != 0xcd0 && port != 0xcc8) : (port != 0xcc0 && port != 0xcc4))) {
 		IOLog("PearAML: refused SystemIO port=0x%x width=%u write=%u\n", port, width, write);
 		return false;
 	}

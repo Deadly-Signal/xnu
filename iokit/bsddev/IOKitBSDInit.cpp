@@ -767,6 +767,19 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 		OSSafeReleaseNULL(regEntry);
 	}
 
+	// pearBoot explicitly selects an ext-family RAM disk. Unlike the generic
+	// IOBSD match-completion barrier above, this is a filesystem-specific
+	// readiness notification, published only after ext4's vfs_fsadd succeeds.
+	// Never enter vfs_mountroot with an unregistered root filesystem.
+	unsigned pearRootExt4 = 0;
+	if (PE_parse_boot_argn("pear_root_ext4", &pearRootExt4, sizeof(pearRootExt4))
+	    && pearRootExt4 && rdBootVar[0] == 'm' && rdBootVar[1] == 'd') {
+		if (!IOServiceWaitForMatchingResource("PearExt4RootReady", 120ULL * kSecondScale)) {
+			panic("pearOS: ext4 root filesystem did not register");
+		}
+		IOLog("pearOS: ext4 root filesystem ready\n");
+	}
+
 //
 //	See if we have a RAMDisk property in /chosen/memory-map.  If so, make it into a device.
 //	It will become /dev/mdx, where x is 0-f.
