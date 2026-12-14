@@ -75,11 +75,11 @@ extern int acpi_pci_gsi_allowed(uint32_t gsi);
 /* Resolve ISA source overrides; flags: level=1, active-low=2, shared=4. */
 extern int acpi_isa_irq_route(uint8_t irq, uint32_t *gsi, uint32_t *flags);
 
-/* Fixed-event SCI subset. No GPE/AML runtime is implied by this interface. */
+/* SystemIO SCI blocks. GPE lengths include both status and enable bytes. */
 struct pear_sci_info {
 	uint32_t gsi, flags;
 	uint16_t event[2], control[2], gpe[2];
-	uint8_t gpe_length[2];
+	uint8_t gpe_length[2], gpe_base[2];
 	uint16_t smi_command;
 	uint8_t enable_command;
 };

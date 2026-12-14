@@ -274,14 +274,24 @@ IOReturn intxOperation(const char *name, void *owner, void *vectorArg,
 	return delivered ? kIOReturnSuccess : kIOReturnAborted;
 }
 
-// Fixed power-button SCI dispatch. Run only when explicitly requested
-// until a full namespace/GPE runtime is installed. Do not claim other
-// fixed events, enable GPEs, or silently consume power-management events.
+} // namespace
+
+#include "PearAmlRuntime.inc"
+
+namespace {
+struct GpeByte {
+	uint16_t status, enable;
+	uint8_t base, owned, edge, pending;
+};
+
 struct FixedSci {
 	pear_sci_info info;
 	uint32_t vector;
 	uint64_t sequence;
 	uint32_t pending;
+	bool aml;
+	unsigned byteCount;
+	GpeByte bytes[256 / 8]; // Validated, disjoint ACPI GPE number ranges.
 };
 FixedSci fixedSci;
 constexpr uint16_t powerButton = 1U << 8;
@@ -298,21 +308,100 @@ bool fixedSciFilter(void *context)
 		}
 	}
 	if (claimed) __atomic_add_fetch(&sci->pending, 1, __ATOMIC_RELEASE);
+	// externalInterrupt holds routeLock across the filter. Mask before
+	// acknowledging edges so another edge can latch while AML runs.
+	for (unsigned i = 0; i < sci->byteCount; ++i) {
+		auto &reg = sci->bytes[i];
+		uint8_t enabled = inb(reg.enable);
+		uint8_t active = inb(reg.status) & enabled & reg.owned;
+		if (!active) continue;
+		outb(reg.enable, enabled & ~active);
+		if (active & reg.edge) outb(reg.status, active & reg.edge);
+		__atomic_fetch_or(&reg.pending, active, __ATOMIC_RELEASE);
+		claimed = true;
+	}
 	return claimed;
+}
+
+void startGpes(FixedSci &sci)
+{
+	unsigned count = 0;
+	for (unsigned block = 0; block < 2; ++block) {
+		unsigned size = sci.info.gpe_length[block] / 2;
+		for (unsigned j = 0; j < size; ++j) {
+			GpeByte reg = {};
+			reg.status = sci.info.gpe[block] + j;
+			reg.enable = reg.status + size;
+			reg.base = sci.info.gpe_base[block] + j * 8;
+			for (unsigned bit = 0; bit < 8; ++bit) {
+				int trigger = pear_aml_trigger(reg.base + bit);
+				if (trigger != 1 && trigger != 2) continue;
+				reg.owned |= 1U << bit;
+				if (trigger == 2) reg.edge |= 1U << bit;
+			}
+			if (reg.owned) sci.bytes[count++] = reg;
+		}
+	}
+	// Publish complete descriptors before unmasking. Preserve latched
+	// hotplug requests that arrived during namespace initialization.
+	auto state = IOSimpleLockLockDisableInterrupt(routeLock);
+	sci.byteCount = count;
+	for (unsigned i = 0; i < count; ++i) {
+		auto &reg = sci.bytes[i];
+		outb(reg.enable, inb(reg.enable) | reg.owned);
+	}
+	IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+}
+
+void serviceGpes(FixedSci &sci)
+{
+	for (unsigned i = 0; i < sci.byteCount; ++i) {
+		auto &reg = sci.bytes[i];
+		uint8_t pending = __atomic_exchange_n(&reg.pending, 0, __ATOMIC_ACQ_REL);
+		for (unsigned bit = 0; bit < 8; ++bit) {
+			uint8_t mask = 1U << bit;
+			if (!(pending & mask)) continue;
+			unsigned number = reg.base + bit;
+			int error = pear_aml_gpe(number);
+			if (error) {
+				IOLog("PearACPI: GPE %02x failed (%d), left masked\n", number, error);
+				continue;
+			}
+			// Serialize enable-byte updates with sibling events in the ISR.
+			auto state = IOSimpleLockLockDisableInterrupt(routeLock);
+			if (!(reg.edge & mask)) outb(reg.status, mask);
+			outb(reg.enable, inb(reg.enable) | mask);
+			IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+		}
+	}
 }
 
 void fixedSciWorker(void *context, wait_result_t)
 {
 	auto *sci = static_cast<FixedSci *>(context);
+	bool runtime = sci->aml && pear_aml_start();
+	if (runtime) {
+		startGpes(*sci);
+		IOLog("PearAML: runtime ready, %u active GPE bytes\n", sci->byteCount);
+	}
 	for (;;) {
 		IOReturn result = intxOperation("PearWaitINTx", sci, &sci->vector, nullptr, &sci->sequence);
 		uint32_t count = __atomic_exchange_n(&sci->pending, 0, __ATOMIC_ACQ_REL);
 		if (count) IOLog("PearACPI: fixed SCI power-button event (%u)\n", count);
-		if (result == kIOReturnSuccess || result == kIOReturnTimeout) continue;
+		if (result == kIOReturnSuccess || result == kIOReturnTimeout) {
+			serviceGpes(*sci);
+			continue;
+		}
 		// The route may have been masked by the storm guard. Stop only our
 		// event and relinquish the route; never disturb other firmware bits.
+		auto state = IOSimpleLockLockDisableInterrupt(routeLock);
+		for (unsigned i = 0; i < sci->byteCount; ++i) {
+			auto &reg = sci->bytes[i];
+			outb(reg.enable, inb(reg.enable) & ~reg.owned);
+		}
 		for (uint16_t port : sci->info.event)
 			if (port) outw(port + 2, inw(port + 2) & ~powerButton);
+		IOSimpleLockUnlockEnableInterrupt(routeLock, state);
 		(void)intxOperation("PearReleaseINTx", sci, &sci->vector, nullptr, nullptr);
 		IOLog("PearACPI: SCI service stopped\n");
 		break;
@@ -322,15 +411,17 @@ void fixedSciWorker(void *context, wait_result_t)
 
 void startFixedSci()
 {
-	unsigned enabled = 0;
+	unsigned enabled = 0, aml = 0;
 	PE_parse_boot_argn("pear_fixed_sci", &enabled, sizeof(enabled));
-	if (!enabled) return;
+	PE_parse_boot_argn("pear_aml_runtime", &aml, sizeof(aml));
+	if (!enabled && aml != 1) return;
 	auto &sci = fixedSci;
+	sci.aml = aml == 1;
 	if (!acpi_get_fixed_sci(&sci.info)) {
 		IOLog("PearACPI: unsupported fixed SCI registers\n");
 		return;
 	}
-	// No GPE runtime yet. Preserve any pre-existing firmware event ownership.
+	// Preserve any pre-existing firmware event ownership.
 	for (unsigned i = 0; i < 2; ++i) {
 		uint16_t port = sci.info.event[i];
 		if (port && (inw(port + 2) & ~powerButton)) return;

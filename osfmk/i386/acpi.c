@@ -881,6 +881,12 @@ acpi_get_fixed_sci(struct pear_sci_info *info)
 	    !candidate.event[0] || !candidate.control[0]) return 0;
 	candidate.gpe_length[0] = fadt->Gpe0BlkLen;
 	candidate.gpe_length[1] = fadt->Gpe1BlkLen;
+	candidate.gpe_base[1] = fadt->Gpe1Base;
+	/* Each status byte has a matching enable byte. Both blocks share
+	 * the same two-hex-digit _Exx/_Lxx method namespace. */
+	if (candidate.gpe_length[1] &&
+	    (candidate.gpe_base[1] < candidate.gpe_length[0] * 4U ||
+	    candidate.gpe_base[1] + candidate.gpe_length[1] * 4U > 256U)) return 0;
 	if ((candidate.gpe_length[0] & 1) || (candidate.gpe_length[1] & 1) ||
 	    candidate.gpe_length[0] > 64 || candidate.gpe_length[1] > 64 ||
 	    !pear_fixed_port(fadt, fadt->V1_Gpe0Blk, __builtin_offsetof(FADT_DESCRIPTOR, XGpe0Blk),
