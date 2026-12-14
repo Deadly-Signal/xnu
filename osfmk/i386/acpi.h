@@ -43,6 +43,7 @@
 #define REAL_MODE_BOOTSTRAP_OFFSET 0x2000
 
 #ifndef ASSEMBLER
+#include <stdbool.h>
 typedef void (*acpi_sleep_callback)(void * refcon);
 extern vm_offset_t acpi_install_wake_handler(void);
 extern void        acpi_sleep_kernel(acpi_sleep_callback func, void * refcon);
@@ -63,6 +64,33 @@ extern uint32_t    acpi_get_enabled_processor_apic_ids(uint32_t *apic_ids, uint3
 
 /* True only when a valid ACPI FADT advertises an i8042 controller. */
 extern int acpi_has_8042(void);
+
+/* Validated MADT IOAPIC descriptors and reserved firmware interrupts. */
+struct pear_ioapic_info {
+	uint32_t address;
+	uint32_t gsi_base;
+};
+extern uint32_t acpi_get_ioapics(struct pear_ioapic_info *info, uint32_t capacity);
+extern int acpi_pci_gsi_allowed(uint32_t gsi);
+/* Resolve ISA source overrides; flags: level=1, active-low=2, shared=4. */
+extern int acpi_isa_irq_route(uint8_t irq, uint32_t *gsi, uint32_t *flags);
+
+/* Fixed-event SCI subset. No GPE/AML runtime is implied by this interface. */
+struct pear_sci_info {
+	uint32_t gsi, flags;
+	uint16_t event[2], control[2], gpe[2];
+	uint8_t gpe_length[2];
+	uint16_t smi_command;
+	uint8_t enable_command;
+};
+extern int acpi_get_fixed_sci(struct pear_sci_info *info);
+
+/* Exclusive legacy ISA route. Filter runs in interrupt context, must
+ * acknowledge the device and must not sleep or call the routing API. */
+typedef bool (*pear_irq_filter_t)(void *context);
+extern bool pear_register_isa_irq(uint8_t irq, pear_irq_filter_t filter,
+    void *context, uint32_t *vector);
+extern void pear_release_isa_irq(void *context, uint32_t vector);
 #endif  /* ASSEMBLER */
 
 #endif /* !_I386_ACPI_H_ */

@@ -719,6 +719,195 @@ acpi_has_8042(void)
 	       (fadt->IapcBootArch & BAF_8042_KEYBOARD_CONTROLLER) != 0;
 }
 
+/* The PCI platform only owns unclaimed GSIs above the ISA range.
+ * Reserve SCI, interrupt source overrides and NMI sources for ACPI/ISA.
+ * Never walk malformed MADT subtable lengths. */
+static const MULTIPLE_APIC_TABLE *
+pear_madt(void)
+{
+	uint64_t rsdp = efi_get_rsdp_physaddr();
+	if (!rsdp) return NULL;
+	const MULTIPLE_APIC_TABLE *madt =
+	    (const MULTIPLE_APIC_TABLE *)acpi_find_table(rsdp, ACPI_SIG_MADT);
+	if (!madt || madt->Length < sizeof(*madt) || madt->Length > 1024 * 1024)
+		return NULL;
+	return madt;
+}
+
+uint32_t
+acpi_get_ioapics(struct pear_ioapic_info *info, uint32_t capacity)
+{
+	const MULTIPLE_APIC_TABLE *madt = pear_madt();
+	if (!madt || !info || !capacity) return 0;
+	const uint8_t *p = (const uint8_t *)(madt + 1);
+	const uint8_t *end = (const uint8_t *)madt + madt->Length;
+	uint32_t count = 0;
+	while (p < end) {
+		if (end - p < 2 || p[1] < 2 || end - p < p[1]) return 0;
+		if (p[0] == APIC_IO) {
+			if (p[1] < sizeof(MADT_IO_APIC) || count == capacity) return 0;
+			const MADT_IO_APIC *io = (const MADT_IO_APIC *)p;
+			if (!io->Address || (io->Address & 0xfff)) return 0;
+			for (uint32_t i = 0; i < count; ++i)
+				if (info[i].address == io->Address || info[i].gsi_base == io->Interrupt)
+					return 0;
+			info[count].address = io->Address;
+			info[count++].gsi_base = io->Interrupt;
+		}
+		p += p[1];
+	}
+	return count;
+}
+
+int
+acpi_pci_gsi_allowed(uint32_t gsi)
+{
+	if (gsi < 16) return 0;
+	const MULTIPLE_APIC_TABLE *madt = pear_madt();
+	uint64_t rsdp = efi_get_rsdp_physaddr();
+	const FADT_DESCRIPTOR *fadt = rsdp ?
+	    (const FADT_DESCRIPTOR *)acpi_find_table(rsdp, FADT_SIG) : NULL;
+	if (!madt || !fadt || fadt->Length < __builtin_offsetof(FADT_DESCRIPTOR, SciInt) + sizeof(fadt->SciInt)
+	    || gsi == fadt->SciInt) return 0;
+	const uint8_t *p = (const uint8_t *)(madt + 1);
+	const uint8_t *end = (const uint8_t *)madt + madt->Length;
+	while (p < end) {
+		if (end - p < 2 || p[1] < 2 || end - p < p[1]) return 0;
+		if (p[0] == APIC_XRUPT_OVERRIDE) {
+			if (p[1] < sizeof(MADT_INTERRUPT_OVERRIDE)) return 0;
+			if (((const MADT_INTERRUPT_OVERRIDE *)p)->Interrupt == gsi) return 0;
+		} else if (p[0] == APIC_NMI) {
+			if (p[1] < sizeof(MADT_NMI_SOURCE)) return 0;
+			if (((const MADT_NMI_SOURCE *)p)->Interrupt == gsi) return 0;
+		}
+		p += p[1];
+	}
+	return 1;
+}
+
+static int
+acpi_legacy_irq_route(uint32_t irq, bool sci, uint32_t *gsi, uint32_t *flags)
+{
+	if ((!sci && irq >= 16) || !gsi || !flags) return 0;
+	const MULTIPLE_APIC_TABLE *madt = pear_madt();
+	uint64_t rsdp = efi_get_rsdp_physaddr();
+	const FADT_DESCRIPTOR *fadt = rsdp ?
+	    (const FADT_DESCRIPTOR *)acpi_find_table(rsdp, FADT_SIG) : NULL;
+	if (!madt || !fadt ||
+	    fadt->Length < __builtin_offsetof(FADT_DESCRIPTOR, SciInt) + sizeof(fadt->SciInt) ||
+	    (sci ? irq != fadt->SciInt : irq == fadt->SciInt)) return 0;
+	uint32_t result = irq, mode = sci ? 3U : 0U;
+	bool found = false;
+	const uint8_t *end = (const uint8_t *)madt + madt->Length;
+	for (const uint8_t *p = (const uint8_t *)(madt + 1); p < end; p += p[1]) {
+		if (end - p < 2 || p[1] < 2 || end - p < p[1]) return 0;
+		if (p[0] != APIC_XRUPT_OVERRIDE) continue;
+		if (p[1] < sizeof(MADT_INTERRUPT_OVERRIDE)) return 0;
+		const MADT_INTERRUPT_OVERRIDE *iso = (const MADT_INTERRUPT_OVERRIDE *)p;
+		if (iso->Bus != 0 || iso->Source != irq) continue;
+		if (found || iso->Polarity == 2 || iso->TriggerMode == 2 ||
+		    iso->Reserved1 || (p[8] & 0xf0)) return 0;
+		found = true;
+		result = iso->Interrupt;
+		mode = ((iso->TriggerMode == 3 || (sci && !iso->TriggerMode)) ? 1U : 0U) |
+		    ((iso->Polarity == 3 || (sci && !iso->Polarity)) ? 2U : 0U);
+	}
+	if ((!sci && result == fadt->SciInt) || (sci && !(mode & 1))) return 0;
+	for (const uint8_t *p = (const uint8_t *)(madt + 1); p < end; p += p[1]) {
+		if (p[0] == APIC_NMI) {
+			if (p[1] < sizeof(MADT_NMI_SOURCE) ||
+			    ((const MADT_NMI_SOURCE *)p)->Interrupt == result) return 0;
+		} else if (p[0] == APIC_XRUPT_OVERRIDE) {
+			const MADT_INTERRUPT_OVERRIDE *iso = (const MADT_INTERRUPT_OVERRIDE *)p;
+			if (iso->Bus == 0 && iso->Source != irq && iso->Interrupt == result) return 0;
+		}
+	}
+	*gsi = result;
+	*flags = mode;
+	return 1;
+}
+
+int
+acpi_isa_irq_route(uint8_t irq, uint32_t *gsi, uint32_t *flags)
+{
+	return acpi_legacy_irq_route(irq, false, gsi, flags);
+}
+
+/* Prefer a valid extended GAS; never truncate a 64-bit hardware address.
+ * This first SCI service only supports the standard SystemIO layout. */
+static bool
+pear_fixed_port(const FADT_DESCRIPTOR *fadt, uint32_t legacy, size_t gas_offset,
+    unsigned length, unsigned access, uint16_t *port)
+{
+	uint64_t address = legacy;
+	if (fadt->Length >= gas_offset + sizeof(ACPI_GENERIC_ADDRESS)) {
+		const ACPI_GENERIC_ADDRESS *gas =
+		    (const ACPI_GENERIC_ADDRESS *)((const uint8_t *)fadt + gas_offset);
+		if (gas->Address) {
+			if (gas->AddressSpaceId != 1 || gas->RegisterBitOffset != 0 ||
+			    (gas->AccessWidth && gas->AccessWidth != access) ||
+			    (gas->RegisterBitWidth && gas->RegisterBitWidth != length * 8))
+				return false;
+			address = gas->Address;
+		}
+	}
+	if (address && (!length || address > 65536U - length ||
+	    (access == 2 && (address & 1)))) return false;
+	*port = (uint16_t)address;
+	return true;
+}
+
+int
+acpi_get_fixed_sci(struct pear_sci_info *info)
+{
+	uint64_t rsdp = efi_get_rsdp_physaddr();
+	const FADT_DESCRIPTOR *fadt = rsdp ?
+	    (const FADT_DESCRIPTOR *)acpi_find_table(rsdp, FADT_SIG) : NULL;
+	if (!info || !fadt || fadt->Length < 116 || fadt->PwrButton ||
+	    (((const uint8_t *)fadt)[114] & 0x10) || !fadt->SciInt ||
+	    fadt->Pm1EvtLen != 4 || fadt->Pm1CntLen != 2)
+		return 0;
+	struct pear_sci_info candidate = {0};
+	if (!acpi_legacy_irq_route(fadt->SciInt, true, &candidate.gsi, &candidate.flags))
+		return 0;
+	if (!pear_fixed_port(fadt, fadt->V1_Pm1aEvtBlk, __builtin_offsetof(FADT_DESCRIPTOR, XPm1aEvtBlk),
+	    4, 2, &candidate.event[0]) ||
+	    !pear_fixed_port(fadt, fadt->V1_Pm1bEvtBlk, __builtin_offsetof(FADT_DESCRIPTOR, XPm1bEvtBlk),
+	    4, 2, &candidate.event[1]) ||
+	    !pear_fixed_port(fadt, fadt->V1_Pm1aCntBlk, __builtin_offsetof(FADT_DESCRIPTOR, XPm1aCntBlk),
+	    2, 2, &candidate.control[0]) ||
+	    !pear_fixed_port(fadt, fadt->V1_Pm1bCntBlk, __builtin_offsetof(FADT_DESCRIPTOR, XPm1bCntBlk),
+	    2, 2, &candidate.control[1]) ||
+	    !candidate.event[0] || !candidate.control[0]) return 0;
+	candidate.gpe_length[0] = fadt->Gpe0BlkLen;
+	candidate.gpe_length[1] = fadt->Gpe1BlkLen;
+	if ((candidate.gpe_length[0] & 1) || (candidate.gpe_length[1] & 1) ||
+	    candidate.gpe_length[0] > 64 || candidate.gpe_length[1] > 64 ||
+	    !pear_fixed_port(fadt, fadt->V1_Gpe0Blk, __builtin_offsetof(FADT_DESCRIPTOR, XGpe0Blk),
+	    candidate.gpe_length[0], 1, &candidate.gpe[0]) ||
+	    !pear_fixed_port(fadt, fadt->V1_Gpe1Blk, __builtin_offsetof(FADT_DESCRIPTOR, XGpe1Blk),
+	    candidate.gpe_length[1], 1, &candidate.gpe[1])) return 0;
+	if (fadt->SmiCmd <= UINT16_MAX) {
+		candidate.smi_command = (uint16_t)fadt->SmiCmd;
+		candidate.enable_command = fadt->AcpiEnable;
+	}
+	/* Reject overlapping blocks before using their port addresses. */
+	const uint16_t ports[] = {candidate.event[0], candidate.event[1], candidate.control[0],
+	    candidate.control[1], candidate.gpe[0], candidate.gpe[1]};
+	const unsigned sizes[] = {4, 4, 2, 2, candidate.gpe_length[0], candidate.gpe_length[1]};
+	for (unsigned i = 0; i < 6; ++i) {
+		if (i >= 4 && (!!ports[i] != !!sizes[i])) return 0;
+		if (!ports[i]) continue;
+		for (unsigned j = 0; j < i; ++j)
+			if (ports[j] && ports[i] < ports[j] + sizes[j] &&
+			    ports[j] < ports[i] + sizes[i]) return 0;
+		if (candidate.smi_command >= ports[i] && candidate.smi_command < ports[i] + sizes[i])
+			return 0;
+	}
+	*info = candidate;
+	return 1;
+}
+
 /*
  * pearOS: MADT entry type 9 (ACPI 4.0 and later) describes a processor with
  * a 32-bit local x2APIC ID. The Acpi_v1.h headers shipped with XNU predate

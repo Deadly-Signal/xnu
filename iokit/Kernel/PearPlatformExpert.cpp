@@ -25,11 +25,17 @@
 #include <IOKit/IOLocks.h>
 extern "C" {
 #include <i386/lapic.h>
+#include <i386/acpi.h>
 #include <i386/machine_routines.h>
 #include <kern/cpu_number.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <kern/processor.h>
+#include <kern/thread.h>
+#include <architecture/i386/pio.h>
+#include <pexpert/pexpert.h>
+// Private machine mapping API, used here by the in-kernel platform expert.
+vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 }
 
 #include "PearCPU.h"
@@ -55,6 +61,310 @@ struct Route {
 };
 Route routes[LAPIC_DEFAULT_INTERRUPT_BASE - firstVector];
 IOSimpleLock *routeLock;
+constexpr unsigned vectorCount = sizeof(routes) / sizeof(routes[0]);
+constexpr unsigned maxIoApics = 8;
+constexpr unsigned maxShared = 8;
+struct IoApic {
+	volatile uint32_t *registers;
+	uint32_t base, count;
+};
+IoApic ioapics[maxIoApics];
+unsigned ioapicCount;
+struct IntxOwner {
+	void *owner;
+	volatile uint8_t *isr;
+	pear_irq_filter_t filter;
+	void *context;
+	uint64_t sequence;
+};
+struct IntxLine {
+	IoApic *controller;
+	uint32_t gsi;
+	uint8_t flags;
+	uint8_t emptyInterrupts;
+	IntxOwner clients[maxShared];
+};
+IntxLine intxLines[vectorCount];
+
+// ABI shared with the PCI provider. ISR is a validated, retained, read-to-clear
+// VirtIO ISR capability. No driver callbacks execute in interrupt context.
+struct IntxRequest {
+	uint32_t gsi;
+	uint32_t flags;
+	volatile uint8_t *isr;
+};
+// Generic filter ABI: a driver acknowledges only its own device and returns
+// whether it claimed the interrupt. Lifetime is synchronized by routeLock.
+struct FilterRequest {
+	uint32_t gsi;
+	uint32_t flags;
+	pear_irq_filter_t filter;
+	void *context;
+};
+
+uint32_t ioRead(IoApic *io, uint32_t reg)
+{
+	io->registers[0] = reg;
+	return io->registers[4];
+}
+void ioWrite(IoApic *io, uint32_t reg, uint32_t value)
+{
+	io->registers[0] = reg;
+	io->registers[4] = value;
+}
+uint32_t lineRegister(const IntxLine &line)
+{
+	return 0x10 + 2 * (line.gsi - line.controller->base);
+}
+void maskLine(IntxLine &line)
+{
+	uint32_t reg = lineRegister(line);
+	ioWrite(line.controller, reg, ioRead(line.controller, reg) | (1U << 16));
+}
+void discoverIoApics()
+{
+	pear_ioapic_info info[maxIoApics] = {};
+	unsigned count = acpi_get_ioapics(info, maxIoApics);
+	for (unsigned i = 0; i < count; ++i) {
+		auto *regs = reinterpret_cast<volatile uint32_t *>(ml_io_map(info[i].address, 4096));
+		if (!regs) return;
+		IoApic io = {regs, info[i].gsi_base, 0};
+		uint32_t version = ioRead(&io, 1);
+		io.count = ((version >> 16) & 0xff) + 1;
+		if (version == UINT32_MAX || io.count > 120 || io.base > UINT32_MAX - io.count) return;
+		for (unsigned j = 0; j < i; ++j) {
+			if (io.base < ioapics[j].base + ioapics[j].count &&
+			    ioapics[j].base < io.base + io.count) return;
+		}
+		ioapics[i] = io;
+	}
+	ioapicCount = count;
+	IOLog("PearPlatformExpert: %u IOAPIC controllers available\n", count);
+}
+
+IOReturn intxOperation(const char *name, void *owner, void *vectorArg,
+    void *requestArg, void *sequenceArg)
+{
+	if (!routeLock || !owner || !vectorArg) return kIOReturnBadArgument;
+	const bool isa = !strcmp(name, "PearAllocateISA");
+	const bool sci = !strcmp(name, "PearAllocateSCI");
+	const bool generic = isa || sci || !strcmp(name, "PearAllocateFilterINTx");
+	const bool allocate = generic || !strcmp(name, "PearAllocateINTx");
+	const bool release = !strcmp(name, "PearReleaseINTx");
+	auto *vector = static_cast<uint32_t *>(vectorArg);
+	auto *sequence = static_cast<uint64_t *>(sequenceArg);
+	IntxRequest normalized = {};
+	pear_irq_filter_t filter = nullptr;
+	void *context = nullptr;
+	if (allocate && requestArg) {
+		if (generic) {
+			auto *req = static_cast<FilterRequest *>(requestArg);
+			normalized.gsi = req->gsi;
+			normalized.flags = req->flags;
+			filter = req->filter;
+			context = req->context;
+		} else normalized = *static_cast<IntxRequest *>(requestArg);
+	}
+	auto *request = &normalized;
+	if (!release && !sequence) return kIOReturnBadArgument;
+	if (allocate && (!requestArg || (!request->isr && !filter) ||
+	    (request->flags & ~7U) || (!isa && !sci && (!(request->flags & 1) ||
+	    !acpi_pci_gsi_allowed(request->gsi)))))
+		return kIOReturnUnsupported;
+	auto state = IOSimpleLockLockDisableInterrupt(routeLock);
+	if (allocate) {
+		unsigned apic = cpu_to_lapic[boot_cpu_id];
+		unsigned index = vectorCount;
+		IoApic *controller = nullptr;
+		bool existing = false;
+		for (unsigned i = 0; i < ioapicCount; ++i) {
+			if (request->gsi >= ioapics[i].base &&
+			    request->gsi - ioapics[i].base < ioapics[i].count)
+				controller = &ioapics[i];
+		}
+		if (controller && apic < 255 && lapic_interrupt_base == LAPIC_DEFAULT_INTERRUPT_BASE) {
+			for (unsigned i = 0; i < vectorCount; ++i) {
+				if (intxLines[i].controller && intxLines[i].gsi == request->gsi) {
+					index = i;
+					existing = true;
+					break;
+				}
+				if (index == vectorCount && !routes[i].owner && !intxLines[i].controller)
+					index = i;
+			}
+		}
+		if (index < vectorCount) {
+			auto &line = intxLines[index];
+			if ((!existing || (line.flags == request->flags && (line.flags & 4))) &&
+			    (!existing || line.emptyInterrupts < 32)) {
+				for (auto &client : line.clients) {
+					if (client.owner) continue;
+					if (!existing) {
+						line.controller = controller;
+						line.gsi = request->gsi;
+						line.flags = (uint8_t)request->flags;
+						line.emptyInterrupts = 0;
+						uint32_t reg = lineRegister(line);
+						// Never take over an already enabled firmware route.
+						if (!(ioRead(controller, reg) & (1U << 16))) {
+							line.controller = nullptr;
+							break;
+						}
+						ioWrite(controller, reg + 1, apic << 24);
+						ioWrite(controller, reg, (1U << 16) | ((request->flags & 1) ? (1U << 15) : 0) |
+						    ((request->flags & 2) ? (1U << 13) : 0) | (firstVector + index));
+					}
+					client.owner = owner;
+					client.isr = request->isr;
+					client.filter = filter;
+					client.context = context;
+					*sequence = client.sequence;
+					*vector = firstVector + index;
+					uint32_t reg = lineRegister(line);
+					ioWrite(controller, reg, ioRead(controller, reg) & ~(1U << 16));
+					IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+					return kIOReturnSuccess;
+				}
+			}
+		}
+		IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+		return kIOReturnNoResources;
+	}
+	unsigned index = *vector - firstVector;
+	if (index >= vectorCount || !intxLines[index].controller) {
+		IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+		return kIOReturnNotOpen;
+	}
+	auto &line = intxLines[index];
+	IntxOwner *client = nullptr;
+	for (auto &candidate : line.clients) {
+		if (candidate.owner == owner) { client = &candidate; break; }
+	}
+	if (!client) {
+		IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+		return kIOReturnNotOpen;
+	}
+	if (release) {
+		client->owner = nullptr;
+		client->isr = nullptr;
+		client->filter = nullptr;
+		client->context = nullptr;
+		bool occupied = false;
+		for (auto &candidate : line.clients) occupied |= candidate.owner != nullptr;
+		if (!occupied) {
+			maskLine(line);
+			line.controller = nullptr;
+		}
+		IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+		thread_wakeup((event_t)client);
+		return kIOReturnSuccess;
+	}
+	uint64_t deadline;
+	clock_interval_to_deadline(5, NSEC_PER_SEC, &deadline);
+	while (client->owner == owner && *sequence == client->sequence && line.emptyInterrupts < 32) {
+		wait_result_t result = assert_wait_deadline((event_t)client, THREAD_UNINT, deadline);
+		IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+		if (result == THREAD_WAITING) result = thread_block(THREAD_CONTINUE_NULL);
+		if (result != THREAD_AWAKENED) return kIOReturnTimeout;
+		state = IOSimpleLockLockDisableInterrupt(routeLock);
+	}
+	bool delivered = client->owner == owner && *sequence != client->sequence;
+	if (delivered) *sequence = client->sequence;
+	IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+	return delivered ? kIOReturnSuccess : kIOReturnAborted;
+}
+
+// Fixed power-button SCI dispatch. Run only when explicitly requested
+// until a full namespace/GPE runtime is installed. Do not claim other
+// fixed events, enable GPEs, or silently consume power-management events.
+struct FixedSci {
+	pear_sci_info info;
+	uint32_t vector;
+	uint64_t sequence;
+	uint32_t pending;
+};
+FixedSci fixedSci;
+constexpr uint16_t powerButton = 1U << 8;
+
+bool fixedSciFilter(void *context)
+{
+	auto *sci = static_cast<FixedSci *>(context);
+	bool claimed = false;
+	for (uint16_t port : sci->info.event) {
+		if (!port) continue;
+		if ((inw(port) & inw(port + 2)) & powerButton) {
+			outw(port, powerButton); // PM1_STS is write-one-to-clear
+			claimed = true;
+		}
+	}
+	if (claimed) __atomic_add_fetch(&sci->pending, 1, __ATOMIC_RELEASE);
+	return claimed;
+}
+
+void fixedSciWorker(void *context, wait_result_t)
+{
+	auto *sci = static_cast<FixedSci *>(context);
+	for (;;) {
+		IOReturn result = intxOperation("PearWaitINTx", sci, &sci->vector, nullptr, &sci->sequence);
+		uint32_t count = __atomic_exchange_n(&sci->pending, 0, __ATOMIC_ACQ_REL);
+		if (count) IOLog("PearACPI: fixed SCI power-button event (%u)\n", count);
+		if (result == kIOReturnSuccess || result == kIOReturnTimeout) continue;
+		// The route may have been masked by the storm guard. Stop only our
+		// event and relinquish the route; never disturb other firmware bits.
+		for (uint16_t port : sci->info.event)
+			if (port) outw(port + 2, inw(port + 2) & ~powerButton);
+		(void)intxOperation("PearReleaseINTx", sci, &sci->vector, nullptr, nullptr);
+		IOLog("PearACPI: SCI service stopped\n");
+		break;
+	}
+	thread_terminate(current_thread());
+}
+
+void startFixedSci()
+{
+	unsigned enabled = 0;
+	PE_parse_boot_argn("pear_fixed_sci", &enabled, sizeof(enabled));
+	if (!enabled) return;
+	auto &sci = fixedSci;
+	if (!acpi_get_fixed_sci(&sci.info)) {
+		IOLog("PearACPI: unsupported fixed SCI registers\n");
+		return;
+	}
+	// No GPE runtime yet. Preserve any pre-existing firmware event ownership.
+	for (unsigned i = 0; i < 2; ++i) {
+		uint16_t port = sci.info.event[i];
+		if (port && (inw(port + 2) & ~powerButton)) return;
+		for (unsigned j = sci.info.gpe_length[i] / 2; j < sci.info.gpe_length[i]; ++j)
+			if (inb(sci.info.gpe[i] + j)) return;
+	}
+	if (!(inw(sci.info.control[0]) & 1)) {
+		if (!sci.info.smi_command || !sci.info.enable_command) return;
+		outb(sci.info.smi_command, sci.info.enable_command);
+		for (unsigned i = 0; i < 100 && !(inw(sci.info.control[0]) & 1); ++i)
+			IOSleep(1);
+		if (!(inw(sci.info.control[0]) & 1)) return;
+	}
+	// Mask and clear only the power-button event before installing the route.
+	for (uint16_t port : sci.info.event) {
+		if (!port) continue;
+		outw(port + 2, inw(port + 2) & ~powerButton);
+		outw(port, powerButton);
+	}
+	FilterRequest request = {sci.info.gsi, sci.info.flags, fixedSciFilter, &sci};
+	if (intxOperation("PearAllocateSCI", &sci, &sci.vector, &request, &sci.sequence) != kIOReturnSuccess) {
+		IOLog("PearACPI: SCI route unavailable\n");
+		return;
+	}
+	thread_t thread;
+	if (kernel_thread_start(fixedSciWorker, &sci, &thread) != KERN_SUCCESS) {
+		(void)intxOperation("PearReleaseINTx", &sci, &sci.vector, nullptr, nullptr);
+		return;
+	}
+	thread_deallocate(thread);
+	for (uint16_t port : sci.info.event)
+		if (port) outw(port + 2, inw(port + 2) | powerButton);
+	IOLog("PearACPI: fixed SCI ready GSI=%u vector=0x%x\n", sci.info.gsi, sci.vector);
+}
 
 // The trap path encodes the CPU above the vector byte. Keep interrupt context
 // independent of kext lifetimes: only touch permanent platform event storage.
@@ -65,22 +375,60 @@ void externalInterrupt(void *, void *, void *, int source)
 		Route *route = &routes[index];
 		IOSimpleLockLock(routeLock);
 		bool active = route->owner != nullptr;
+		IntxOwner *wake[maxShared] = {};
+		unsigned count = 0;
 		if (active) {
 			++route->sequence;
+		} else if (intxLines[index].controller) {
+			auto &line = intxLines[index];
+			for (auto &client : line.clients) {
+				if (client.owner && (client.filter ? client.filter(client.context) :
+				    (client.isr && (*client.isr & 3)))) {
+					++client.sequence;
+					wake[count++] = &client;
+				}
+			}
+			// A device not owned by this driver must not livelock the CPU.
+			if (count) line.emptyInterrupts = 0;
+			else if (++line.emptyInterrupts >= 32) {
+				maskLine(line);
+				for (auto &client : line.clients)
+					if (client.owner) wake[count++] = &client;
+			}
 		}
 		IOSimpleLockUnlock(routeLock);
-		if (active) {
-			thread_wakeup((event_t)route);
-		}
+		if (active) thread_wakeup((event_t)route);
+		for (unsigned i = 0; i < count; ++i) thread_wakeup((event_t)wake[i]);
 	}
 	lapic_end_of_interrupt();
 }
+}
+
+extern "C" bool
+pear_register_isa_irq(uint8_t irq, pear_irq_filter_t filter, void *context, uint32_t *vector)
+{
+	if (!filter || !context || !vector) return false;
+	FilterRequest req = {};
+	if (!acpi_isa_irq_route(irq, &req.gsi, &req.flags)) return false;
+	req.filter = filter;
+	req.context = context;
+	uint64_t sequence = 0;
+	return intxOperation("PearAllocateISA", context, vector, &req, &sequence) == kIOReturnSuccess;
+}
+
+extern "C" void
+pear_release_isa_irq(void *context, uint32_t vector)
+{
+	(void)intxOperation("PearReleaseINTx", context, &vector, nullptr, nullptr);
 }
 
 IOReturn
 PearPlatformExpert::callPlatformFunction(const char *name, bool wait, void *owner,
     void *vectorArg, void *addressArg, void *sequenceArg)
 {
+	if (name && (!strcmp(name, "PearAllocateINTx") || !strcmp(name, "PearAllocateFilterINTx") ||
+	    !strcmp(name, "PearReleaseINTx") || !strcmp(name, "PearWaitINTx")))
+		return intxOperation(name, owner, vectorArg, addressArg, sequenceArg);
 	const bool allocate = name && !strcmp(name, "PearAllocateMSI");
 	const bool release = name && !strcmp(name, "PearReleaseMSI");
 	if (!allocate && !release && (!name || strcmp(name, "PearWaitMSI"))) {
@@ -97,7 +445,7 @@ PearPlatformExpert::callPlatformFunction(const char *name, bool wait, void *owne
 		unsigned apic = cpu_to_lapic[boot_cpu_id];
 		if (addressArg && apic < 255 && lapic_interrupt_base == LAPIC_DEFAULT_INTERRUPT_BASE) {
 			for (auto &route : routes) {
-				if (!route.owner) {
+				if (!route.owner && !intxLines[&route - routes].controller) {
 					route.owner = owner;
 					*sequence = route.sequence;
 					*vector = firstVector + (unsigned)(&route - routes);
@@ -161,6 +509,7 @@ PearPlatformExpert::start(IOService *provider)
 	if (!routeLock) {
 		return false;
 	}
+	discoverIoApics();
 	ml_install_interrupt_handler(this, 0, this, externalInterrupt, nullptr);
 
 	/*
@@ -172,6 +521,7 @@ PearPlatformExpert::start(IOService *provider)
 		IOLog("PearPlatformExpert: processor bring-up failed\n");
 		return false;
 	}
+	startFixedSci();
 
 	return true;
 }

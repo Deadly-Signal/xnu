@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: APSL-2.0
  * Copyright (c) 2026 pearOS XNU Edition contributors.
  *
- * PC console keyboard transport. The generic platform does not yet route
- * legacy ISA interrupts, so the console input thread owns the i8042 and
- * drains it alongside the UART. No interrupt handler calls the tty.
+ * PC console keyboard transport. IRQ1 drains the i8042 into a bounded SPSC
+ * ring; the console thread decodes and feeds the BSD tty. If firmware lacks
+ * a usable ISA route, retain the bounded polled transport.
  */
 #include <mach/vm_types.h>
 #include <i386/pear_ps2_keyboard.h>
@@ -30,6 +30,36 @@ enum {
 };
 
 static struct pear_ps2_keymap keymap;
+static uint32_t irq_vector;
+static bool irq_mode;
+static uint8_t ring[256];
+static unsigned int head, tail, dropped;
+static unsigned int reported_irq;
+
+/* One producer (IRQ) and one consumer (console thread). Store the byte
+ * before publishing head; the consumer releases tail after reading it. */
+static bool
+ps2_interrupt(void *context)
+{
+	(void)context;
+	bool claimed = false;
+	for (unsigned int i = 0; i < 64; ++i) {
+		uint8_t status = inb(PS2_STATUS);
+		if (status == 0xff || !(status & PS2_OBF)) break;
+		uint8_t byte = inb(PS2_DATA);
+		claimed = true;
+		if (status & PS2_AUX) continue;
+		unsigned int write = __atomic_load_n(&head, __ATOMIC_RELAXED);
+		unsigned int read = __atomic_load_n(&tail, __ATOMIC_ACQUIRE);
+		if ((status & PS2_ERROR) || write - read >= sizeof(ring)) {
+			__atomic_store_n(&dropped, 1, __ATOMIC_RELEASE);
+			continue;
+		}
+		ring[write % sizeof(ring)] = byte;
+		__atomic_store_n(&head, write + 1, __ATOMIC_RELEASE);
+	}
+	return claimed;
+}
 
 /* Bound each wait to approximately 50ms; absent hardware cannot hang boot. */
 static bool
@@ -122,6 +152,21 @@ pear_ps2_keyboard_init(void)
 	    !ps2_device_command(0xf4)) {
 		goto fail;
 	}
+	/* The platform expert is initialized before BSD starts the console
+	 * input thread. Install the route while the device IRQ is masked. */
+	unsigned int force_poll = 0;
+	PE_parse_boot_argn("pear_ps2_poll", &force_poll, sizeof(force_poll));
+	if (!force_poll && pear_register_isa_irq(1, ps2_interrupt, &keymap, &irq_vector)) {
+		/* 0xae enabled the keyboard clock after the first config read.
+		 * Do not restore that stale disable bit when enabling IRQ1. */
+		config = (config | PS2_IRQ1) & ~0x10;
+		if (ps2_write(PS2_COMMAND, 0x60) && ps2_write(PS2_DATA, config)) {
+			irq_mode = true;
+			printf("pearOS: PS/2 IRQ1 routed vector=0x%x\n", irq_vector);
+		} else {
+			pear_release_isa_irq(&keymap, irq_vector);
+		}
+	}
 	printf("pearOS: PS/2 console keyboard ready\n");
 	return true;
 
@@ -134,18 +179,31 @@ void
 pear_ps2_keyboard_poll(void)
 {
 	/* Bound each drain for scheduling fairness; never inject mouse data. */
+	if (irq_mode && __atomic_exchange_n(&dropped, 0, __ATOMIC_ACQ_REL)) {
+		// A lost make/break byte invalidates modifier state and prefixes.
+		keymap = (struct pear_ps2_keymap){0};
+		__atomic_store_n(&tail, __atomic_load_n(&head, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+	}
 	for (unsigned int i = 0; i < 64; ++i) {
-		uint8_t status = inb(PS2_STATUS);
-		if (status == 0xff || !(status & PS2_OBF)) {
-			break;
-		}
-		uint8_t byte = inb(PS2_DATA);
-		if (status & PS2_AUX) {
-			continue;
-		}
-		if (status & PS2_ERROR) {
-			keymap = (struct pear_ps2_keymap){0};
-			continue;
+		uint8_t byte;
+		if (irq_mode) {
+			unsigned int read = __atomic_load_n(&tail, __ATOMIC_RELAXED);
+			if (read == __atomic_load_n(&head, __ATOMIC_ACQUIRE)) break;
+			byte = ring[read % sizeof(ring)];
+			__atomic_store_n(&tail, read + 1, __ATOMIC_RELEASE);
+			if (!reported_irq) {
+				reported_irq = 1;
+				printf("pearOS: PS/2 IRQ1 input delivered\n");
+			}
+		} else {
+			uint8_t status = inb(PS2_STATUS);
+			if (status == 0xff || !(status & PS2_OBF)) break;
+			byte = inb(PS2_DATA);
+			if (status & PS2_AUX) continue;
+			if (status & PS2_ERROR) {
+				keymap = (struct pear_ps2_keymap){0};
+				continue;
+			}
 		}
 		uint8_t chars[PEAR_PS2_MAX_BYTES];
 		unsigned int count = pear_ps2_decode(&keymap, byte, chars);
