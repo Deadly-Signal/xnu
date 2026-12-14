@@ -749,9 +749,11 @@ acpi_get_ioapics(struct pear_ioapic_info *info, uint32_t capacity)
 			const MADT_IO_APIC *io = (const MADT_IO_APIC *)p;
 			if (!io->Address || (io->Address & 0xfff)) return 0;
 			for (uint32_t i = 0; i < count; ++i)
-				if (info[i].address == io->Address || info[i].gsi_base == io->Interrupt)
+				if (info[i].address == io->Address || info[i].gsi_base == io->Interrupt ||
+				    info[i].id == io->IoApicId)
 					return 0;
 			info[count].address = io->Address;
+			info[count].id = io->IoApicId;
 			info[count++].gsi_base = io->Interrupt;
 		}
 		p += p[1];

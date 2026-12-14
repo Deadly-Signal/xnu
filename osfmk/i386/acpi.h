@@ -69,6 +69,7 @@ extern int acpi_has_8042(void);
 struct pear_ioapic_info {
 	uint32_t address;
 	uint32_t gsi_base;
+	uint32_t id;
 };
 extern uint32_t acpi_get_ioapics(struct pear_ioapic_info *info, uint32_t capacity);
 extern int acpi_pci_gsi_allowed(uint32_t gsi);

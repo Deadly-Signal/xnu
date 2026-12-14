@@ -66,7 +66,8 @@ constexpr unsigned maxIoApics = 8;
 constexpr unsigned maxShared = 8;
 struct IoApic {
 	volatile uint32_t *registers;
-	uint32_t base, count;
+	uint32_t base, count, id, version;
+	uint16_t requester;
 };
 IoApic ioapics[maxIoApics];
 unsigned ioapicCount;
@@ -128,9 +129,10 @@ void discoverIoApics()
 	for (unsigned i = 0; i < count; ++i) {
 		auto *regs = reinterpret_cast<volatile uint32_t *>(ml_io_map(info[i].address, 4096));
 		if (!regs) return;
-		IoApic io = {regs, info[i].gsi_base, 0};
+		IoApic io = {regs, info[i].gsi_base, 0, info[i].id, 0, 0};
 		uint32_t version = ioRead(&io, 1);
 		io.count = ((version >> 16) & 0xff) + 1;
+		io.version = version & 0xff;
 		if (version == UINT32_MAX || io.count > 120 || io.base > UINT32_MAX - io.count) return;
 		for (unsigned j = 0; j < i; ++j) {
 			if (io.base < ioapics[j].base + ioapics[j].count &&
@@ -141,6 +143,8 @@ void discoverIoApics()
 	ioapicCount = count;
 	IOLog("PearPlatformExpert: %u IOAPIC controllers available\n", count);
 }
+
+#include "PearInterruptRemap.inc"
 
 IOReturn intxOperation(const char *name, void *owner, void *vectorArg,
     void *requestArg, void *sequenceArg)
@@ -189,7 +193,7 @@ IOReturn intxOperation(const char *name, void *owner, void *vectorArg,
 					existing = true;
 					break;
 				}
-				if (index == vectorCount && !routes[i].owner && !intxLines[i].controller)
+				if (index == vectorCount && !routes[i].owner && !intxLines[i].controller && !retiredVectors[i])
 					index = i;
 			}
 		}
@@ -210,9 +214,16 @@ IOReturn intxOperation(const char *name, void *owner, void *vectorArg,
 							line.controller = nullptr;
 							break;
 						}
-						ioWrite(controller, reg + 1, apic << 24);
-						ioWrite(controller, reg, (1U << 16) | ((request->flags & 1) ? (1U << 15) : 0) |
-						    ((request->flags & 2) ? (1U << 13) : 0) | (firstVector + index));
+						uint32_t lo = (1U << 16) | ((request->flags & 1) ? (1U << 15) : 0) |
+						    ((request->flags & 2) ? (1U << 13) : 0) | (firstVector + index);
+						uint32_t hi = apic << 24;
+						if (pearIr) {
+							uint8_t vector = firstVector + index;
+							programIr(vector, apic, controller->requester, true);
+							pear_ir_ioapic(vector, (uint8_t)(line.gsi - controller->base), request->flags, &lo, &hi);
+						}
+						ioWrite(controller, reg + 1, hi);
+						ioWrite(controller, reg, lo);
 					}
 					client.owner = owner;
 					client.isr = request->isr;
@@ -253,6 +264,11 @@ IOReturn intxOperation(const char *name, void *owner, void *vectorArg,
 		for (auto &candidate : line.clients) occupied |= candidate.owner != nullptr;
 		if (!occupied) {
 			maskLine(line);
+			if (pearIr) {
+				// No stale LAPIC vector may be recycled before it is drained.
+				if (line.flags & 1) line.controller->registers[0x40 / 4] = line.gsi - line.controller->base;
+				retireIr(index);
+			}
 			line.controller = nullptr;
 		}
 		IOSimpleLockUnlockEnableInterrupt(routeLock, state);
@@ -289,7 +305,7 @@ struct FixedSci {
 	uint32_t vector;
 	uint64_t sequence;
 	uint32_t pending;
-	bool aml;
+	bool aml, ec;
 	unsigned byteCount;
 	GpeByte bytes[256 / 8]; // Validated, disjoint ACPI GPE number ranges.
 };
@@ -379,7 +395,7 @@ void serviceGpes(FixedSci &sci)
 void fixedSciWorker(void *context, wait_result_t)
 {
 	auto *sci = static_cast<FixedSci *>(context);
-	bool runtime = sci->aml && pear_aml_start();
+	bool runtime = sci->aml && pear_aml_start(sci->ec);
 	bool started = false;
 	for (;;) {
 		// Keep latched hotplug bits pending until PCI can resolve bridge
@@ -415,15 +431,31 @@ void fixedSciWorker(void *context, wait_result_t)
 
 void startFixedSci()
 {
-	unsigned enabled = 0, aml = 0;
+	unsigned enabled = 0, aml = 0, ec = 0;
 	PE_parse_boot_argn("pear_fixed_sci", &enabled, sizeof(enabled));
 	PE_parse_boot_argn("pear_aml_runtime", &aml, sizeof(aml));
+	PE_parse_boot_argn("pear_acpi_ec", &ec, sizeof(ec));
 	if (!enabled && aml != 1) return;
 	auto &sci = fixedSci;
 	sci.aml = aml == 1;
 	if (!acpi_get_fixed_sci(&sci.info)) {
 		IOLog("PearACPI: unsupported fixed SCI registers\n");
 		return;
+	}
+	// EC ports must not alias fixed ACPI register blocks. Only the
+	// explicit experimental boot mode may request the conventional pair.
+	sci.ec = sci.aml && ec == 1;
+	for (unsigned i = 0; i < 2 && sci.ec; ++i) {
+		for (unsigned port = 0x62; port <= 0x66; port += 4) {
+			if ((sci.info.event[i] && port >= sci.info.event[i] && port < sci.info.event[i] + 4U) ||
+			    (sci.info.control[i] && port >= sci.info.control[i] && port < sci.info.control[i] + 2U) ||
+			    (sci.info.gpe[i] && port >= sci.info.gpe[i] && port < sci.info.gpe[i] + sci.info.gpe_length[i]) ||
+			    port == sci.info.smi_command) sci.ec = false;
+		}
+		unsigned first = sci.info.gpe_base[i];
+		unsigned count = (sci.info.gpe_length[i] / 2U) * 8U;
+		for (unsigned n = first; n < first + count && n < 256; ++n)
+			ecGpeMask[n / 8] |= 1U << (n % 8);
 	}
 	// Preserve any pre-existing firmware event ownership.
 	for (unsigned i = 0; i < 2; ++i) {
@@ -465,6 +497,7 @@ void startFixedSci()
 // independent of kext lifetimes: only touch permanent platform event storage.
 void externalInterrupt(void *, void *, void *, int source)
 {
+	bool eoiDone = false;
 	unsigned index = (source & 0xffU) - firstVector;
 	if (index < sizeof(routes) / sizeof(routes[0])) {
 		Route *route = &routes[index];
@@ -491,11 +524,19 @@ void externalInterrupt(void *, void *, void *, int source)
 					if (client.owner) wake[count++] = &client;
 			}
 		}
+		// With an edge IRTE the local APIC cannot broadcast a level EOI.
+		// The IOAPIC's directed EOI uses the remapped RTE's virtual vector.
+		if (pearIr && intxLines[index].controller && (intxLines[index].flags & 1)) {
+			auto &line = intxLines[index];
+			lapic_end_of_interrupt();
+			line.controller->registers[0x40 / 4] = line.gsi - line.controller->base;
+			eoiDone = true;
+		}
 		IOSimpleLockUnlock(routeLock);
 		if (active) thread_wakeup((event_t)route);
 		for (unsigned i = 0; i < count; ++i) thread_wakeup((event_t)wake[i]);
 	}
-	lapic_end_of_interrupt();
+	if (!eoiDone) lapic_end_of_interrupt();
 }
 }
 
@@ -522,15 +563,25 @@ PearPlatformExpert::callPlatformFunction(const char *name, bool wait, void *owne
     void *vectorArg, void *addressArg, void *sequenceArg)
 {
 	if (name && !strcmp(name, "PearRegisterPCIHotplug")) {
-		if (!owner) return kIOReturnBadArgument;
-		PearPciEvent empty = nullptr;
-		return __atomic_compare_exchange_n(&pciEvent, &empty, reinterpret_cast<PearPciEvent>(owner),
-		    false, __ATOMIC_RELEASE, __ATOMIC_RELAXED) ? kIOReturnSuccess : kIOReturnBusy;
+		if (!owner || !vectorArg) return kIOReturnBadArgument;
+		// Only the non-unloadable boot PCI provider registers these callbacks.
+		// Publish the complete pair while holding the route lock, then allow
+		// the SCI worker to acquire the immutable callbacks without it.
+		auto state = IOSimpleLockLockDisableInterrupt(routeLock);
+		if (__atomic_load_n(&pciEvent, __ATOMIC_RELAXED)) {
+			IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+			return kIOReturnBusy;
+		}
+		pciConfigRead = reinterpret_cast<PearPciConfigRead>(vectorArg);
+		__atomic_store_n(&pciEvent, reinterpret_cast<PearPciEvent>(owner), __ATOMIC_RELEASE);
+		IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+		return kIOReturnSuccess;
 	}
 	if (name && (!strcmp(name, "PearAllocateINTx") || !strcmp(name, "PearAllocateFilterINTx") ||
 	    !strcmp(name, "PearReleaseINTx") || !strcmp(name, "PearWaitINTx")))
 		return intxOperation(name, owner, vectorArg, addressArg, sequenceArg);
-	const bool allocate = name && !strcmp(name, "PearAllocateMSI");
+	const bool message = name && !strcmp(name, "PearAllocateMSIMessage");
+	const bool allocate = message || (name && !strcmp(name, "PearAllocateMSI"));
 	const bool release = name && !strcmp(name, "PearReleaseMSI");
 	if (!allocate && !release && (!name || strcmp(name, "PearWaitMSI"))) {
 		return IOService::callPlatformFunction(name, wait, owner, vectorArg, addressArg, sequenceArg);
@@ -542,15 +593,25 @@ PearPlatformExpert::callPlatformFunction(const char *name, bool wait, void *owne
 	auto *sequence = static_cast<uint64_t *>(sequenceArg);
 	auto state = IOSimpleLockLockDisableInterrupt(routeLock);
 	if (allocate) {
-		// Physical, fixed delivery to the boot CPU (no interrupt remapping).
 		unsigned apic = cpu_to_lapic[boot_cpu_id];
-		if (addressArg && apic < 255 && lapic_interrupt_base == LAPIC_DEFAULT_INTERRUPT_BASE) {
-			for (auto &route : routes) {
-				if (!route.owner && !intxLines[&route - routes].controller) {
+		auto *req = message ? static_cast<MsiMessage *>(addressArg) : nullptr;
+		// Require an exact requester (including validated PCIe paths) and
+		// coverage by the firmware's single segment-zero DRHD.
+		bool sourceOk = !pearIr || irCovers(req);
+		if (addressArg && sourceOk && apic < 255 && lapic_interrupt_base == LAPIC_DEFAULT_INTERRUPT_BASE) {
+			for (unsigned i = 0; i < vectorCount; ++i) {
+				auto &route = routes[i];
+				if (!route.owner && !intxLines[i].controller && !retiredVectors[i]) {
+					uint32_t addr = 0xfee00000U | (apic << 12), data = firstVector + i;
+					*vector = firstVector + i;
+					if (pearIr) {
+						programIr((uint8_t)*vector, apic, (uint16_t)req->requester, true);
+						pear_ir_msi((uint8_t)*vector, &addr, &data);
+					}
 					route.owner = owner;
 					*sequence = route.sequence;
-					*vector = firstVector + (unsigned)(&route - routes);
-					*static_cast<uint32_t *>(addressArg) = 0xfee00000U | (apic << 12);
+					if (req) { req->address = addr; req->data = data; }
+					else *static_cast<uint32_t *>(addressArg) = addr;
 					IOSimpleLockUnlockEnableInterrupt(routeLock, state);
 					return kIOReturnSuccess;
 				}
@@ -566,6 +627,7 @@ PearPlatformExpert::callPlatformFunction(const char *name, bool wait, void *owne
 	}
 	Route *route = &routes[index];
 	if (release) {
+		if (pearIr) retireIr(index);
 		route->owner = nullptr;
 		IOSimpleLockUnlockEnableInterrupt(routeLock, state);
 		thread_wakeup((event_t)route);
@@ -611,6 +673,7 @@ PearPlatformExpert::start(IOService *provider)
 		return false;
 	}
 	discoverIoApics();
+	startVtd();
 	ml_install_interrupt_handler(this, 0, this, externalInterrupt, nullptr);
 
 	/*
