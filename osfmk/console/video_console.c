@@ -102,6 +102,7 @@
 
 #include <pexpert/pexpert.h>
 #include <sys/kdebug.h>
+#include <sys/errno.h>
 
 #include "iso_font.c"
 #if defined(XNU_TARGET_OS_OSX)
@@ -2791,6 +2792,71 @@ vc_initialize(__unused struct vc_info * vinfo_p)
 	} else if (!vc_uiscale) {
 		vc_uiscale = 1;
 	}
+}
+
+/*
+ * pearOS: attach the kernel text console to a framebuffer owned by a driver.
+ *
+ * The console normally renders into the booter-provided GOP framebuffer and is
+ * only active when the video console is the selected console. A graphics driver
+ * can instead point it at its own scanout (for example the VirtIO GPU backing)
+ * while serial output stays active, and mirror the console stream into it. The
+ * caller passes a kernel virtual address that stays valid until the next call.
+ */
+int
+pear_video_console_attach(uint64_t baseaddr, uint32_t width, uint32_t height,
+    uint32_t depth, uint32_t rowbytes)
+{
+	const uint32_t bytes_per_pixel = (depth + 7) / 8;
+
+	if (!baseaddr || width < ISO_CHAR_WIDTH * 8 || height < ISO_CHAR_HEIGHT * 4 ||
+	    !bytes_per_pixel || bytes_per_pixel > 4 || rowbytes < width * bytes_per_pixel ||
+	    !vm_initialized) {
+		return EINVAL;
+	}
+
+	/* Free the previous text buffer and stop drawing before changing it. */
+	if (gc_initialized) {
+		gc_enable(FALSE);
+	}
+
+	vinfo.v_width = width;
+	vinfo.v_height = height;
+	vinfo.v_depth = depth;
+	vinfo.v_rowbytes = rowbytes;
+	vinfo.v_baseaddr = baseaddr;
+	vinfo.v_physaddr = 0;
+	vinfo.v_type = 0;
+	vinfo.v_scale = 0;
+	vinfo.v_rotate = 0;
+	vinfo.v_name[0] = 0;
+
+	gc_ops.initialize = vc_initialize;
+	gc_ops.enable = vc_enable;
+	gc_ops.paint_char = vc_paint_char;
+	gc_ops.scroll_down = vc_scroll_down;
+	gc_ops.scroll_up = vc_scroll_up;
+	gc_ops.clear_screen = vc_clear_screen;
+	gc_ops.hide_cursor = vc_reverse_cursor;
+	gc_ops.show_cursor = vc_reverse_cursor;
+	gc_ops.update_color = vc_update_color;
+	gc_initialize(&vinfo);
+
+	gc_graphics_boot = FALSE;
+	gc_desire_text = FALSE;
+	gc_acquired = TRUE;
+	gc_enable(TRUE);
+	return 0;
+}
+
+/* Render one console character into the attached framebuffer. */
+void
+pear_video_console_putc(char c)
+{
+	if (!gc_initialized || !gc_enabled || !vinfo.v_depth) {
+		return;
+	}
+	vcputc_options(c, false);
 }
 
 void

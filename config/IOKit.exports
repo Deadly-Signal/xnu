@@ -141,6 +141,11 @@ _PE_boot_args
 _PE_parse_boot_argn
 _PE_parse_boot_arg_str
 
+# pearOS: render the kernel console into a driver-owned scanout.
+_pear_console_set_mirror
+_pear_video_console_attach
+_pear_video_console_putc
+
 __ZN9IOService28CreateNameMatchingDictionaryEP8OSStringP12OSDictionary
 __ZN9IOService28CreateNameMatchingDictionaryEPKcP12OSDictionary
 __ZN9IOService32CreatePropertyMatchingDictionaryEPKcP8OSObjectP12OSDictionary

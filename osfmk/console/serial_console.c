@@ -113,6 +113,21 @@ static struct {
 extern int serial_getc(void);
 extern void serial_putc_options(char, bool);
 
+/*
+ * pearOS console mirror. Registered by a graphics driver so console text can
+ * be drawn a second time onto a driver-owned scanout. Single assignment, no
+ * locking: the pointer is written once before the mirror is used and never
+ * cleared while producers may still call it.
+ */
+typedef void (*pear_console_mirror_t)(char);
+static pear_console_mirror_t pear_console_mirror;
+
+void
+pear_console_set_mirror(pear_console_mirror_t mirror)
+{
+	pear_console_mirror = mirror;
+}
+
 #if DEBUG || DEVELOPMENT
 TUNABLE(bool, allow_printf_from_interrupts_disabled_context, "nointr_consio", false);
 #else
@@ -261,6 +276,17 @@ _cnputc(char c, bool poll)
 	}
 
 	cons_ops[idx].putc(c, poll);
+
+	/*
+	 * pearOS: every character that reaches the active console is also seen by
+	 * an optional mirror. A graphics driver registers one so kernel logs,
+	 * panics and the BSD console tty (the shell) can be rendered onto a
+	 * scanout while serial output keeps working. The hook must not block or
+	 * allocate: producers run from any context.
+	 */
+	if (pear_console_mirror) {
+		pear_console_mirror(c);
+	}
 }
 
 /**

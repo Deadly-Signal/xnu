@@ -76,6 +76,11 @@ typedef struct vc_progress_user_options vc_progress_user_options;
 void vcputc(char);
 void vcputc_options(char, bool);
 
+/* pearOS: render kernel console text into a driver-owned framebuffer. */
+int pear_video_console_attach(uint64_t baseaddr, uint32_t width,
+    uint32_t height, uint32_t depth, uint32_t rowbytes);
+void pear_video_console_putc(char c);
+
 void video_scroll_up(   void    *start,
     void    *end,
     void    *dest );
