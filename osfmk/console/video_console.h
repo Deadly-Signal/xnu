@@ -80,6 +80,8 @@ void vcputc_options(char, bool);
 int pear_video_console_attach(uint64_t baseaddr, uint32_t width,
     uint32_t height, uint32_t depth, uint32_t rowbytes);
 void pear_video_console_putc(char c);
+/* Whether the firmware framebuffer was selected as the boot console. */
+bool pear_video_console_uses_gop(void);
 
 void video_scroll_up(   void    *start,
     void    *end,

@@ -118,6 +118,15 @@
 
 struct vc_info vinfo;
 
+/* Once selected, the firmware scanout is the boot text console. */
+static bool pear_gop_console_active;
+
+bool
+pear_video_console_uses_gop(void)
+{
+	return pear_gop_console_active;
+}
+
 void noroot_icon_test(void);
 
 
@@ -3145,6 +3154,26 @@ vcattach(void)
 #endif /* defined(CONFIG_VC_PROGRESS_METER_SUPPORT) */
 	simple_lock_init(&vc_progress_lock, 0);
 
+#if defined(__x86_64__)
+	/*
+	 * pearBoot supplies a mapped GOP framebuffer. Keep serial as the active
+	 * console (including its keyboard), but acquire the video console as text.
+	 * This also uses the normal msgbuf replay below rather than losing the
+	 * kernel messages emitted before the video console was acquired.
+	 */
+	unsigned int pear_gop_console = 0;
+	const boolean_t mirror_gop = console_is_serial() &&
+	    PE_parse_boot_argn("pear_gop_console", &pear_gop_console,
+	    sizeof(pear_gop_console)) && pear_gop_console != 0 &&
+	    vinfo.v_physaddr != 0 && vinfo.v_baseaddr != 0 &&
+	    vinfo.v_depth == 32 && vinfo.v_width >= ISO_CHAR_WIDTH * 8 &&
+	    vinfo.v_height >= ISO_CHAR_HEIGHT * 4 &&
+	    (uint64_t)vinfo.v_rowbytes >= (uint64_t)vinfo.v_width * 4;
+	if (mirror_gop) {
+		gc_graphics_boot = FALSE;
+	}
+#endif
+
 	if (gc_graphics_boot == FALSE) {
 		long index;
 
@@ -3166,6 +3195,15 @@ vcattach(void)
 			}
 		}
 	}
+
+#if defined(__x86_64__)
+	if (mirror_gop && gc_enabled) {
+		/* GOP is directly visible: no graphics worker or host flush is needed. */
+		pear_console_set_mirror(pear_video_console_putc);
+		pear_gop_console_active = true;
+		printf("pearOS: GOP text console enabled\n");
+	}
+#endif
 }
 
 #if defined(XNU_TARGET_OS_OSX)

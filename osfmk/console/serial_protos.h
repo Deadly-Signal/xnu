@@ -88,6 +88,9 @@ extern bool enable_dklog_serial_output;
 
 void console_init(void);
 
+/* pearOS: mirror the active serial console onto a framebuffer. */
+void pear_console_set_mirror(void (*mirror)(char));
+
 int _serial_getc(bool wait);
 int _vcgetc(bool wait);
 
