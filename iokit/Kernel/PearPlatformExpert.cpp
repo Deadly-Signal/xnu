@@ -22,6 +22,15 @@
 
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+extern "C" {
+#include <i386/lapic.h>
+#include <i386/machine_routines.h>
+#include <kern/cpu_number.h>
+#include <kern/clock.h>
+#include <kern/sched_prim.h>
+#include <kern/processor.h>
+}
 
 #include "PearCPU.h"
 
@@ -32,9 +41,111 @@ class PearPlatformExpert : public IOPlatformExpert {
 
 public:
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+	IOReturn callPlatformFunction(const char *, bool, void *, void *, void *, void *) override;
 };
 
 OSDefineMetaClassAndStructors(PearPlatformExpert, IOPlatformExpert)
+
+namespace {
+// External IDT entries above the syscall gates and below the local APIC range.
+constexpr unsigned firstVector = 0x90;
+struct Route {
+	void *owner;
+	uint64_t sequence;
+};
+Route routes[LAPIC_DEFAULT_INTERRUPT_BASE - firstVector];
+IOSimpleLock *routeLock;
+
+// The trap path encodes the CPU above the vector byte. Keep interrupt context
+// independent of kext lifetimes: only touch permanent platform event storage.
+void externalInterrupt(void *, void *, void *, int source)
+{
+	unsigned index = (source & 0xffU) - firstVector;
+	if (index < sizeof(routes) / sizeof(routes[0])) {
+		Route *route = &routes[index];
+		IOSimpleLockLock(routeLock);
+		bool active = route->owner != nullptr;
+		if (active) {
+			++route->sequence;
+		}
+		IOSimpleLockUnlock(routeLock);
+		if (active) {
+			thread_wakeup((event_t)route);
+		}
+	}
+	lapic_end_of_interrupt();
+}
+}
+
+IOReturn
+PearPlatformExpert::callPlatformFunction(const char *name, bool wait, void *owner,
+    void *vectorArg, void *addressArg, void *sequenceArg)
+{
+	const bool allocate = name && !strcmp(name, "PearAllocateMSI");
+	const bool release = name && !strcmp(name, "PearReleaseMSI");
+	if (!allocate && !release && (!name || strcmp(name, "PearWaitMSI"))) {
+		return IOService::callPlatformFunction(name, wait, owner, vectorArg, addressArg, sequenceArg);
+	}
+	if (!routeLock || !owner || !vectorArg || (!release && !sequenceArg)) {
+		return kIOReturnBadArgument;
+	}
+	auto *vector = static_cast<uint32_t *>(vectorArg);
+	auto *sequence = static_cast<uint64_t *>(sequenceArg);
+	auto state = IOSimpleLockLockDisableInterrupt(routeLock);
+	if (allocate) {
+		// Physical, fixed delivery to the boot CPU (no interrupt remapping).
+		unsigned apic = cpu_to_lapic[boot_cpu_id];
+		if (addressArg && apic < 255 && lapic_interrupt_base == LAPIC_DEFAULT_INTERRUPT_BASE) {
+			for (auto &route : routes) {
+				if (!route.owner) {
+					route.owner = owner;
+					*sequence = route.sequence;
+					*vector = firstVector + (unsigned)(&route - routes);
+					*static_cast<uint32_t *>(addressArg) = 0xfee00000U | (apic << 12);
+					IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+					return kIOReturnSuccess;
+				}
+			}
+		}
+		IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+		return kIOReturnNoResources;
+	}
+	unsigned index = *vector - firstVector;
+	if (index >= sizeof(routes) / sizeof(routes[0]) || routes[index].owner != owner) {
+		IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+		return kIOReturnNotOpen;
+	}
+	Route *route = &routes[index];
+	if (release) {
+		route->owner = nullptr;
+		IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+		thread_wakeup((event_t)route);
+		return kIOReturnSuccess;
+	}
+	// Register the waiter under the same lock as the ISR's sequence change.
+	// An interrupt delivered before the wait is consumed without blocking.
+	// A wake from an earlier generation can race a fast consumer on a
+	// different CPU. Check the predicate again without extending the timeout.
+	uint64_t deadline;
+	clock_interval_to_deadline(5, NSEC_PER_SEC, &deadline);
+	while (route->owner == owner && *sequence == route->sequence) {
+		wait_result_t result = assert_wait_deadline((event_t)route, THREAD_UNINT, deadline);
+		IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+		if (result == THREAD_WAITING) {
+			result = thread_block(THREAD_CONTINUE_NULL);
+		}
+		if (result != THREAD_AWAKENED) {
+			return kIOReturnTimeout;
+		}
+		state = IOSimpleLockLockDisableInterrupt(routeLock);
+	}
+	bool delivered = route->owner == owner && *sequence != route->sequence;
+	if (delivered) {
+		*sequence = route->sequence;
+	}
+	IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+	return delivered ? kIOReturnSuccess : kIOReturnAborted;
+}
 
 bool
 PearPlatformExpert::start(IOService *provider)
@@ -46,6 +157,11 @@ PearPlatformExpert::start(IOService *provider)
 	}
 
 	setProperty("pearos,platform", "generic-x86");
+	routeLock = IOSimpleLockAlloc();
+	if (!routeLock) {
+		return false;
+	}
+	ml_install_interrupt_handler(this, 0, this, externalInterrupt, nullptr);
 
 	/*
 	 * Register and start the processors. The boot thread is blocked in
