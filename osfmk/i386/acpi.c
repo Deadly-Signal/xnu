@@ -703,6 +703,22 @@ acpi_find_table(uintptr_t rsdp_physaddr, const char *signature)
 	return NULL;
 }
 
+int
+acpi_has_8042(void)
+{
+	uint64_t rsdp_physaddr = efi_get_rsdp_physaddr();
+	if (!rsdp_physaddr) {
+		return false;
+	}
+	const FADT_DESCRIPTOR *fadt =
+	    (const FADT_DESCRIPTOR *)acpi_find_table(rsdp_physaddr, FADT_SIG);
+	/* The IA-PC boot architecture flags are defined in ACPI 2.0+. */
+	return fadt && fadt->Revision >= FADT2_MINUS_REVISION_ID &&
+	       fadt->Length >= __builtin_offsetof(FADT_DESCRIPTOR, IapcBootArch) +
+	       sizeof(fadt->IapcBootArch) &&
+	       (fadt->IapcBootArch & BAF_8042_KEYBOARD_CONTROLLER) != 0;
+}
+
 /*
  * pearOS: MADT entry type 9 (ACPI 4.0 and later) describes a processor with
  * a 32-bit local x2APIC ID. The Acpi_v1.h headers shipped with XNU predate

@@ -14,6 +14,7 @@ osfmk/x86_64/pmap_pcid.c	standard
 osfmk/i386/pal_routines.c	optional pal_i386
 osfmk/x86_64/pal_routines_asm.s	optional pal_i386
 
+osfmk/i386/pear_ps2_keyboard.c	standard
 osfmk/i386/bsd_i386.c		optional mach_bsd
 osfmk/i386/bsd_i386_native.c	optional mach_bsd
 osfmk/i386/machdep_call.c	optional mach_bsd

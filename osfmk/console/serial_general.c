@@ -39,6 +39,11 @@
 #include <console/serial_protos.h>
 #include <libkern/section_keywords.h>
 
+#if defined(__x86_64__)
+#include <i386/pear_ps2_keyboard.h>
+static bool ps2_keyboard_active;
+#endif
+
 extern void cons_cinput(char ch);               /* The BSD routine that gets characters */
 
 SECURITY_READ_ONLY_LATE(unsigned int) serialmode;                               /* Serial mode keyboard and console control */
@@ -54,11 +59,21 @@ serial_keyboard_init(void)
 	kern_return_t   result;
 	thread_t                thread;
 
-	if (!(serialmode & SERIALMODE_INPUT)) { /* Leave if we do not want a serial console */
+	/* Keyboard input is independent of the active output sink and UART. */
+	bool serial_input = (serialmode & SERIALMODE_INPUT) != 0;
+#if defined(__x86_64__)
+	ps2_keyboard_active = pear_ps2_keyboard_init();
+	if (!serial_input && !ps2_keyboard_active) {
 		return;
 	}
-
-	kprintf("Serial keyboard started\n");
+#else
+	if (!serial_input) {
+		return;
+	}
+#endif
+	if (serial_input) {
+		kprintf("Serial keyboard started\n");
+	}
 	result = kernel_thread_start_priority((thread_continue_t)serial_keyboard_start, NULL, MAXPRI_KERNEL, &thread);
 	if (result != KERN_SUCCESS) {
 		panic("serial_keyboard_init");
@@ -81,13 +96,21 @@ serial_keyboard_poll(void)
 	int chr;
 	uint64_t next;
 
-	while (1) {
-		chr = _serial_getc(false); /* Get a character if there is one */
-		if (chr < 0) { /* The serial buffer is empty */
-			break;
+	if (serialmode & SERIALMODE_INPUT) {
+		/* Bound UART work so a busy serial stream cannot starve PS/2. */
+		for (unsigned int i = 0; i < 256; ++i) {
+			chr = _serial_getc(false);
+			if (chr < 0) {
+				break;
+			}
+			cons_cinput((char)chr);
 		}
-		cons_cinput((char)chr); /* Buffer up the character */
 	}
+#if defined(__x86_64__)
+	if (ps2_keyboard_active) {
+		pear_ps2_keyboard_poll();
+	}
+#endif
 
 	clock_interval_to_deadline(16, 1000000, &next); /* Get time of pop */
 

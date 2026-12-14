@@ -60,6 +60,9 @@ extern uint32_t    acpi_count_enabled_logical_processors(void);
  * register and start the processors through ml_processor_register().
  */
 extern uint32_t    acpi_get_enabled_processor_apic_ids(uint32_t *apic_ids, uint32_t max_ids);
+
+/* True only when a valid ACPI FADT advertises an i8042 controller. */
+extern int acpi_has_8042(void);
 #endif  /* ASSEMBLER */
 
 #endif /* !_I386_ACPI_H_ */
