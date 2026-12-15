@@ -760,7 +760,7 @@ PearPlatformExpert::callPlatformFunction(const char *name, bool wait, void *owne
 	if (name && (!strcmp(name, "PearAllocateINTx") || !strcmp(name, "PearAllocateFilterINTx") ||
 	    !strcmp(name, "PearReleaseINTx") || !strcmp(name, "PearWaitINTx")))
 		return intxOperation(name, owner, vectorArg, addressArg, sequenceArg);
-	const bool message = name && !strcmp(name, "PearAllocateMSIMessage");
+	const bool message = name && !strcmp(name, "PearAllocateMSIMessageV2");
 	const bool allocate = message || (name && !strcmp(name, "PearAllocateMSI"));
 	const bool release = name && !strcmp(name, "PearReleaseMSI");
 	if (!allocate && !release && (!name || strcmp(name, "PearWaitMSI"))) {

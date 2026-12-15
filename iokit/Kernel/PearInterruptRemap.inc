@@ -7,7 +7,10 @@ bool pear_ir_program(void *, uint8_t, uint8_t, uint8_t, uint16_t, bool);
 void pear_ir_msi(uint8_t, uint32_t *, uint32_t *);
 void pear_ir_ioapic(uint8_t, uint8_t, uint32_t, uint32_t *, uint32_t *);
 }
-struct MsiMessage { uint32_t segment, requester, address, data, rootBridge; };
+struct MsiMessage {
+	uint32_t segment, requester, address, data;
+	const uint16_t *ancestors;
+};
 constexpr unsigned maxIrDomains = 8;
 struct IrDomain {
 	uint64_t base;
@@ -29,8 +32,9 @@ static bool retiredVectors[vectorCount];
 
 static IrDomain *irSelect(const MsiMessage *req)
 {
-	if (!req || req->segment > 0xffff || req->requester > 0xffff) return nullptr;
+	if (!req || !req->ancestors || req->segment > 0xffff || req->requester > 0xffff) return nullptr;
 	IrDomain *explicitUnit = nullptr, *fallback = nullptr;
+	unsigned best = 0;
 	for (unsigned i = 0; i < irDomainCount; ++i) {
 		auto &domain = irDomains[i];
 		if (domain.segment != req->segment) continue;
@@ -38,9 +42,22 @@ static IrDomain *irSelect(const MsiMessage *req)
 		for (unsigned j = 0; j < domain.count; ++j) {
 			const auto *s = domain.scopes[j];
 			unsigned rid = s[2] | (s[3] << 8);
-			if (rid != req->requester && !(s[0] == 2 && req->rootBridge == rid)) continue;
-			if (explicitUnit && explicitUnit != &domain) return nullptr;
-			explicitUnit = &domain;
+			unsigned rank;
+			if (s[0] == 1) {
+				if (rid != req->requester) continue;
+				rank = 257;
+			} else {
+				const unsigned bus = rid >> 8;
+				// Validated ancestors have strictly increasing bus numbers.
+				if (rid != req->requester &&
+				    (bus >= (req->requester >> 8) || req->ancestors[bus] != rid)) continue;
+				rank = bus + 1;
+			}
+			if (rank == best && explicitUnit != &domain) return nullptr;
+			if (rank > best) {
+				best = rank;
+				explicitUnit = &domain;
+			}
 		}
 	}
 	auto *selected = explicitUnit ? explicitUnit : fallback;
