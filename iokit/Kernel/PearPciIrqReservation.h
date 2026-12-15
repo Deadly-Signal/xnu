@@ -123,6 +123,9 @@ class PearPciIrqHold {
 
 public:
 	bool active() const { return state != State::Idle; }
+	// Quarantine blocks allocation, but must not grant hardware write
+	// authority: the previous transaction no longer has a verified owner.
+	bool held() const { return state == State::Held; }
 
 	template<typename Eligible>
 	bool begin(const PearPciIrqRequest *oldRoutes, unsigned oldSize,

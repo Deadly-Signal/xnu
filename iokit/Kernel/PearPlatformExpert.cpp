@@ -448,7 +448,7 @@ pear_aml_ich9_pirq(uint8_t reg, bool write, uint8_t *value)
 {
 	// The callback is temporary and only the synchronous boot fixture owns it.
 	auto state = IOSimpleLockLockDisableInterrupt(routeLock);
-	const bool held = linkFixtureThread == current_thread() && pciLinkHold.active() &&
+	const bool held = linkFixtureThread == current_thread() && pciLinkHold.held() &&
 	    !pciReservationsReady && (reg == 0x68 || reg == 0x69);
 	auto callback = held ? ich9Pirq : nullptr;
 	IOSimpleLockUnlockEnableInterrupt(routeLock, state);
