@@ -391,26 +391,35 @@ Idle_PTs_init(void)
 	uint64_t        new_physmap_base, new_physmap_max;
 
 	/* Allocate the "idle" kernel page tables: */
+	DBG("pearBoot: allocating physical kernel page tables\n");
 	KPTphys  = ALLOCPAGES(NKPT);            /* level 1 */
+	DBG("pearBoot: physical kernel page tables allocated\n");
 	IdlePTD  = ALLOCPAGES(NPGPTD);          /* level 2 */
+	DBG("pearBoot: IdlePTD allocated\n");
 	IdlePDPT = ALLOCPAGES(1);               /* level 3 */
+	DBG("pearBoot: IdlePDPT allocated\n");
 	IdlePML4 = ALLOCPAGES(1);               /* level 4 */
+	DBG("pearBoot: IdlePML4 allocated\n");
 
 	// Fill the lowest level with everything up to physfree
 	fillkpt(KPTphys,
 	    INTEL_PTE_WRITE, 0, 0, (int)(((uintptr_t)physfree) >> PAGE_SHIFT));
+	DBG("pearBoot: KPTphys filled through physfree\n");
 
 	/* IdlePTD */
 	fillkpt(IdlePTD,
 	    INTEL_PTE_WRITE, (uintptr_t)ID_MAP_VTOP(KPTphys), 0, NKPT);
+	DBG("pearBoot: IdlePTD filled\n");
 
 	// IdlePDPT entries
 	fillkpt(IdlePDPT,
 	    INTEL_PTE_WRITE, (uintptr_t)ID_MAP_VTOP(IdlePTD), 0, NPGPTD);
+	DBG("pearBoot: IdlePDPT filled\n");
 
 	// IdlePML4 single entry for kernel space.
 	fillkpt(IdlePML4 + KERNEL_PML4_INDEX,
 	    INTEL_PTE_WRITE, (uintptr_t)ID_MAP_VTOP(IdlePDPT), 0, 1);
+	DBG("pearBoot: IdlePML4 filled\n");
 
 	postcode(VSTART_PHYSMAP_INIT);
 
@@ -420,9 +429,13 @@ Idle_PTs_init(void)
 	 * two 8-bit entropy values needed for address randomization.
 	 */
 	rand64 = early_random();
+	DBG("pearBoot: early_random complete\n");
 	physmap_init(rand64 & 0xFF, &new_physmap_base, &new_physmap_max);
+	DBG("pearBoot: physmap_init complete\n");
 	doublemap_init((rand64 >> 8) & 0xFF);
+	DBG("pearBoot: doublemap_init complete\n");
 	idt64_remap();
+	DBG("pearBoot: idt64_remap complete\n");
 
 	postcode(VSTART_SET_CR3);
 
@@ -436,7 +449,9 @@ Idle_PTs_init(void)
 	 */
 	physmap_base = new_physmap_base;
 	physmap_max = new_physmap_max;
+	DBG("pearBoot: switching to IdlePML4 at %p\n", IdlePML4);
 	set_cr3_raw((uintptr_t)ID_MAP_VTOP(IdlePML4));
+	DBG("pearBoot: Idle_PTs_init CR3 switch complete\n");
 }
 
 /*
