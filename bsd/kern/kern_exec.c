@@ -2959,6 +2959,7 @@ exec_activate_image(struct image_params *imgp)
 	int once = 1;   /* save SGUID-ness for interpreted files */
 	int i;
 	int itercount = 0;
+	const char *io_stage = "execargs_alloc";
 	proc_t p = vfs_context_proc(imgp->ip_vfs_context);
 
 	/*
@@ -2974,6 +2975,7 @@ exec_activate_image(struct image_params *imgp)
 		goto bad_notrans;
 	}
 
+	io_stage = "exec_save_path";
 	error = exec_save_path(imgp, imgp->ip_user_fname, imgp->ip_seg, &excpath);
 	if (error) {
 		goto bad_notrans;
@@ -2988,6 +2990,7 @@ exec_activate_image(struct image_params *imgp)
 	    UIO_SYSSPACE, CAST_USER_ADDR_T(excpath), imgp->ip_vfs_context);
 
 again:
+	io_stage = "namei";
 	error = namei(ndp);
 	if (error) {
 		if (error == ERESTART) {
@@ -3011,12 +3014,14 @@ again:
 		proc_unlock(p);
 		goto bad_notrans;
 	}
+	io_stage = "proc_transstart";
 	error = proc_transstart(p, 1, 0);
 	proc_unlock(p);
 	if (error) {
 		goto bad_notrans;
 	}
 
+	io_stage = "exec_check_permissions";
 	error = exec_check_permissions(imgp);
 	if (error) {
 		goto bad;
@@ -3028,11 +3033,15 @@ again:
 		*imgp->ip_origvattr = *imgp->ip_vattr;
 	}
 
+	io_stage = "initial executable read";
 	error = vn_rdwr(UIO_READ, imgp->ip_vp, imgp->ip_vdata, PAGE_SIZE, 0,
 	    UIO_SYSSPACE, IO_NODELOCKED,
 	    vfs_context_ucred(imgp->ip_vfs_context),
 	    &resid, vfs_context_proc(imgp->ip_vfs_context));
 	if (error) {
+		if (error == EIO) {
+			printf("pearOS: initial exec read EIO pid=%d residual=%d\n", proc_getpid(p), resid);
+		}
 		goto bad;
 	}
 
@@ -3041,6 +3050,7 @@ again:
 	}
 
 encapsulated_binary:
+	io_stage = "image activator";
 	/* Limit the number of iterations we will attempt on each binary */
 	if (++itercount > EAI_ITERLIMIT) {
 		error = EBADEXEC;
@@ -3125,6 +3135,9 @@ bad:
 	proc_transend(p, 0);
 
 bad_notrans:
+	if (error == EIO) {
+		printf("pearOS: exec activation EIO pid=%d stage=%s\n", proc_getpid(p), io_stage);
+	}
 	if (imgp->ip_strings) {
 		execargs_free(imgp);
 	}

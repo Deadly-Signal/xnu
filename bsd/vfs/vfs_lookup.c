@@ -692,6 +692,8 @@ retry_copy:
 		dp = NULLVP;
 
 		if ((error = lookup(ndp))) {
+			if (error == EIO && proc_getpid(p) == 1)
+				printf("pearOS: init namei lookup EIO\n");
 			goto error_out;
 		}
 
@@ -765,6 +767,8 @@ continue_symlink:
 		/* Gives us a new path to process, and a starting dir */
 		error = lookup_handle_symlink(ndp, &dp, &dp_has_iocount, ctx);
 		if (error != 0) {
+			if (error == EIO && proc_getpid(p) == 1)
+				printf("pearOS: init namei symlink EIO\n");
 			break;
 		}
 		if (dp_has_iocount) {
@@ -1480,6 +1484,8 @@ dirloop:
 	ndp->ni_vp = NULLVP;
 
 	if ((error = cache_lookup_path(ndp, cnp, dp, ctx, &dp_authorized, last_dp))) {
+		if (error == EIO && proc_getpid(vfs_context_proc(ctx)) == 1)
+			printf("pearOS: init lookup cache EIO\n");
 		dp = NULLVP;
 		goto bad;
 	}
@@ -1650,6 +1656,9 @@ unionlookup:
 	if ((cnp->cn_flags & DONOTAUTH) != DONOTAUTH) {
 		error = lookup_authorize_search(dp, cnp, dp_authorized, ctx);
 		if (error) {
+			if (error == EIO && proc_getpid(vfs_context_proc(ctx)) == 1)
+				printf("pearOS: init lookup authorization EIO component=%.*s\n",
+				    cnp->cn_namelen, cnp->cn_nameptr);
 			goto lookup_error;
 		}
 	}
@@ -1694,6 +1703,9 @@ unionlookup:
 	 */
 
 	error = VNOP_LOOKUP(dp, &ndp->ni_vp, cnp, ctx);
+	if (error == EIO && proc_getpid(vfs_context_proc(ctx)) == 1)
+		printf("pearOS: init VNOP_LOOKUP EIO component=%.*s\n",
+		    cnp->cn_namelen, cnp->cn_nameptr);
 
 	if (error) {
 lookup_error:
@@ -1772,6 +1784,8 @@ returned_from_lookup_path:
 	/* We'll always have an iocount on ni_vp when this finishes. */
 	error = lookup_handle_found_vnode(ndp, cnp, rdonly, vbusyflags, &keep_going, nc_generation, wantparent, atroot, ctx);
 	if (error != 0) {
+		if (error == EIO && proc_getpid(vfs_context_proc(ctx)) == 1)
+			printf("pearOS: init lookup found-vnode EIO\n");
 		goto bad2;
 	}
 

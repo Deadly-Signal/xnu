@@ -1388,6 +1388,8 @@ parse_machfile(
 	error = vn_rdwr(UIO_READ, vp, addr, (int)alloc_size, file_offset,
 	    UIO_SYSSPACE, 0, vfs_context_ucred(imgp->ip_vfs_context), &resid, p);
 	if (error) {
+		printf("pearOS: Mach-O load commands read failed offset=%lld size=%llu errno=%d residual=%d\n",
+		    (long long)file_offset, (unsigned long long)alloc_size, error, resid);
 		kfree_data(addr, alloc_size);
 		return LOAD_IOERROR;
 	}
@@ -3876,6 +3878,8 @@ load_code_signature(
 	    &resid,
 	    current_proc());
 	if (error || resid != 0) {
+		printf("pearOS: Mach-O signature read failed offset=%lld size=%u errno=%d residual=%d\n",
+		    (long long)(macho_offset + lcp->dataoff), lcp->datasize, error, resid);
 		ret = LOAD_IOERROR;
 		goto out;
 	}
@@ -4177,6 +4181,7 @@ get_macho_vnode(
 
 	if ((error = vn_rdwr(UIO_READ, vp, (caddr_t)header, sizeof(*header), 0,
 	    UIO_SYSSPACE, IO_NODELOCKED, kerncred, &resid, p)) != 0) {
+		printf("pearOS: Mach-O header read failed errno=%d residual=%d\n", error, resid);
 		error = LOAD_IOERROR;
 		goto bad2;
 	}

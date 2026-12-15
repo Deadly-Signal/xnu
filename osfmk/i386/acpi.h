@@ -85,6 +85,7 @@ struct pear_sci_info {
 	uint8_t enable_command;
 };
 extern int acpi_get_fixed_sci(struct pear_sci_info *info);
+extern uint16_t acpi_get_pm_timer_port(void);
 
 /* Exclusive legacy ISA route. Filter runs in interrupt context, must
  * acknowledge the device and must not sleep or call the routing API. */

@@ -25,6 +25,7 @@
 #include <IOKit/IOLocks.h>
 extern "C" {
 #include <i386/lapic.h>
+#include <i386/mp.h>
 #include <i386/acpi.h>
 #include <i386/machine_routines.h>
 #include <kern/cpu_number.h>
@@ -39,6 +40,8 @@ vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 }
 
 #include "PearCPU.h"
+
+extern "C" bool pear_vm_link_fixture(void);
 
 #define super IOPlatformExpert
 
@@ -68,6 +71,8 @@ struct IoApic {
 	volatile uint32_t *registers;
 	uint32_t base, count, id, version;
 	uint16_t requester;
+	void *irUnit;
+	uint8_t pciReservations[120]; // zero: not reserved; otherwise exact INTx flags
 };
 IoApic ioapics[maxIoApics];
 unsigned ioapicCount;
@@ -129,7 +134,7 @@ void discoverIoApics()
 	for (unsigned i = 0; i < count; ++i) {
 		auto *regs = reinterpret_cast<volatile uint32_t *>(ml_io_map(info[i].address, 4096));
 		if (!regs) return;
-		IoApic io = {regs, info[i].gsi_base, 0, info[i].id, 0, 0};
+		IoApic io = {regs, info[i].gsi_base, 0, info[i].id, 0, 0, nullptr, {}};
 		uint32_t version = ioRead(&io, 1);
 		io.count = ((version >> 16) & 0xff) + 1;
 		io.version = version & 0xff;
@@ -145,6 +150,130 @@ void discoverIoApics()
 }
 
 #include "PearInterruptRemap.inc"
+#include "PearPciIrqReservation.h"
+
+static bool pciReservationsReady;
+static PearPciIrqHold pciLinkHold;
+static thread_t linkFixtureThread;
+
+static IoApic *controllerForGsi(uint32_t gsi)
+{
+	for (unsigned i = 0; i < ioapicCount; ++i)
+		if (gsi >= ioapics[i].base && gsi - ioapics[i].base < ioapics[i].count)
+			return &ioapics[i];
+	return nullptr;
+}
+
+// Called with routeLock held; ACPI reserved-line policy is checked outside
+// the lock by the caller. Never claim firmware/live IOAPIC sources.
+static bool pciGsiQuiescent(uint32_t gsi)
+{
+	auto *io = controllerForGsi(gsi);
+	if (!io) return false;
+	uint32_t rte = ioRead(io, 0x10 + 2 * (gsi - io->base));
+	if (!(rte & (1U << 16)) || (rte & ((1U << 12) | (1U << 14)))) return false;
+	for (const auto &line : intxLines)
+		if (line.controller && line.gsi == gsi) return false;
+	return true;
+}
+
+static bool runLinkFixture(bool completePreflight)
+{
+	unsigned enabled = 0;
+	PE_parse_boot_argn("pear_aml_link_test", &enabled, sizeof(enabled));
+	if (enabled != 1) return true;
+	if (!completePreflight) return false;
+	auto state = IOSimpleLockLockDisableInterrupt(routeLock);
+	if (pciReservationsReady || linkFixtureThread || pciLinkHold.active()) {
+		IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+		return false;
+	}
+	linkFixtureThread = current_thread();
+	IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+	// No AML or allocating Rust code under the route spinlock.
+	bool ok = pear_vm_link_fixture();
+	state = IOSimpleLockLockDisableInterrupt(routeLock);
+	if (pciLinkHold.active()) {
+		(void)pciLinkHold.finish(PearIrqOutcome::Quarantine,
+		    [](const PearPciIrqRequest *, unsigned) {});
+		ok = false;
+	}
+	linkFixtureThread = nullptr;
+	IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+	return ok;
+}
+
+extern "C" bool pear_vm_verify_links(const uint8_t *, size_t, const uint8_t *, size_t,
+    const PearPciIrqRequest *, uint8_t *, size_t);
+
+// New loader snapshots let XNU independently verify each link assignment
+// in an isolated read-only AML namespace. Legacy boots without a snapshot
+// retain the existing immutable firmware routes, never _SRS authority.
+static bool verifyPciLinks(const PearPciIrqRequest *batch, unsigned count, bool *permitted)
+{
+	IORegistryEntry *chosen = IORegistryEntry::fromPath("IODeviceTree:/chosen");
+	if (!chosen) return false;
+	auto *tables = OSDynamicCast(OSData, chosen->getProperty("pearOS,aml-tables"));
+	auto *sources = OSDynamicCast(OSData, chosen->getProperty("pearOS,pci-intx-source"));
+	bool ok = true;
+	if (tables && sources) {
+		uint8_t verified[256] = {};
+		ok = sources->getLength() == count * 68 &&
+		    pear_vm_verify_links((const uint8_t *)tables->getBytesNoCopy(), tables->getLength(),
+		        (const uint8_t *)sources->getBytesNoCopy(), sources->getLength(),
+		        batch, verified, count);
+		for (unsigned i = 0; i < count; ++i)
+			permitted[i] &= ok && verified[i] == 1;
+	}
+	chosen->release();
+	return ok;
+}
+
+// One boot-lifetime reservation batch, before the PCI provider publishes any
+// nubs. The policy is evaluated before acquiring the interrupt spinlock;
+// controller state and conflicting allocations are checked under that lock.
+static IOReturn reservePciRoutes(PearPciIrqRequest *batch, uintptr_t count, bool completePreflight)
+{
+	if (!routeLock || !batch || !count || count > 256) return kIOReturnBadArgument;
+	if (!runLinkFixture(completePreflight)) return kIOReturnUnsupported;
+	bool permitted[256] = {};
+	for (unsigned i = 0; i < count; ++i)
+		permitted[i] = acpi_pci_gsi_allowed(batch[i].gsi) != 0;
+	// No interpreter runs under routeLock. The provider has already
+	// masked PCI sources; the final line-state check remains atomic.
+	if (!verifyPciLinks(batch, (unsigned)count, permitted)) return kIOReturnUnsupported;
+	auto state = IOSimpleLockLockDisableInterrupt(routeLock);
+	if (pciReservationsReady || linkFixtureThread || pciLinkHold.active()) {
+		IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+		return kIOReturnBusy;
+	}
+	for (unsigned i = 0; i < count; ++i)
+		if (!pciGsiQuiescent(batch[i].gsi)) permitted[i] = false;
+	pear_pci_irq_validate_batch(batch, permitted, count);
+	PearPciIrqRequest acceptedRoutes[256];
+	unsigned accepted = 0;
+	for (unsigned i = 0; i < count; ++i)
+		if (batch[i].flags != UINT32_MAX) acceptedRoutes[accepted++] = batch[i];
+
+	// The immutable boot route set is the first user of the transaction
+	// boundary. No AML executes here; a future link update must hold
+	// both verified old and proposed assignments across _SRS.
+	if (!pciLinkHold.begin(nullptr, 0, acceptedRoutes, accepted,
+	    [](uint32_t gsi) { return controllerForGsi(gsi) != nullptr; }) ||
+	    !pciLinkHold.finish(PearIrqOutcome::Committed, [](const PearPciIrqRequest *routes, unsigned n) {
+		    for (unsigned i = 0; i < n; ++i) {
+			    auto *io = controllerForGsi(routes[i].gsi);
+			    io->pciReservations[routes[i].gsi - io->base] = (uint8_t)routes[i].flags;
+		    }
+	    })) {
+		IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+		return kIOReturnBusy;
+	}
+	pciReservationsReady = true;
+	IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+	IOLog("PearPlatformExpert: reserved %u/%u firmware PCI INTx routes before publication\n", accepted, (unsigned)count);
+	return kIOReturnSuccess;
+}
 
 IOReturn intxOperation(const char *name, void *owner, void *vectorArg,
     void *requestArg, void *sequenceArg)
@@ -175,16 +304,21 @@ IOReturn intxOperation(const char *name, void *owner, void *vectorArg,
 	    (request->flags & ~7U) || (!isa && !sci && (!(request->flags & 1) ||
 	    !acpi_pci_gsi_allowed(request->gsi)))))
 		return kIOReturnUnsupported;
+	if (allocate) reapIrVectors();
 	auto state = IOSimpleLockLockDisableInterrupt(routeLock);
 	if (allocate) {
 		unsigned apic = cpu_to_lapic[boot_cpu_id];
 		unsigned index = vectorCount;
-		IoApic *controller = nullptr;
+		IoApic *controller = controllerForGsi(request->gsi);
 		bool existing = false;
-		for (unsigned i = 0; i < ioapicCount; ++i) {
-			if (request->gsi >= ioapics[i].base &&
-			    request->gsi - ioapics[i].base < ioapics[i].count)
-				controller = &ioapics[i];
+		if (controller) {
+			uint8_t reservation = controller->pciReservations[request->gsi - controller->base];
+			if (pciLinkHold.blocks(request->gsi) ||
+			    ((isa || sci) ? reservation != 0 :
+			    (!pciReservationsReady || reservation != request->flags))) {
+				IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+				return kIOReturnUnsupported;
+			}
 		}
 		if (controller && apic < 255 && lapic_interrupt_base == LAPIC_DEFAULT_INTERRUPT_BASE) {
 			for (unsigned i = 0; i < vectorCount; ++i) {
@@ -219,8 +353,12 @@ IOReturn intxOperation(const char *name, void *owner, void *vectorArg,
 						uint32_t hi = apic << 24;
 						if (pearIr) {
 							uint8_t vector = firstVector + index;
-							programIr(vector, apic, controller->requester, true);
-							pear_ir_ioapic(vector, (uint8_t)(line.gsi - controller->base), request->flags, &lo, &hi);
+							uint8_t handle;
+							if (!allocateIr(static_cast<IrDomain *>(controller->irUnit), vector, apic, controller->requester, &handle)) {
+								line.controller = nullptr;
+								break;
+							}
+							pear_ir_ioapic(handle, (uint8_t)(line.gsi - controller->base), request->flags, &lo, &hi);
 						}
 						ioWrite(controller, reg + 1, hi);
 						ioWrite(controller, reg, lo);
@@ -265,7 +403,8 @@ IOReturn intxOperation(const char *name, void *owner, void *vectorArg,
 		if (!occupied) {
 			maskLine(line);
 			if (pearIr) {
-				// No stale LAPIC vector may be recycled before it is drained.
+				// Drain the masked source into the LAPIC; the next allocation
+				// can reap its vector after checking IRR and ISR.
 				if (line.flags & 1) line.controller->registers[0x40 / 4] = line.gsi - line.controller->base;
 				retireIr(index);
 			}
@@ -291,6 +430,43 @@ IOReturn intxOperation(const char *name, void *owner, void *vectorArg,
 }
 
 } // namespace
+
+// This owner is reachable only from the explicit isolated-link fixture
+// before PCI publication. The old/new union blocks other kernel allocators
+// while Rust executes _SRS. Actual firmware routing needs an additional
+// verified route-publication adapter and a chipset-specific writable owner.
+extern "C" bool
+pear_irq_link_begin(const PearPciIrqRequest *before, size_t oldCount,
+    const PearPciIrqRequest *after, size_t newCount)
+{
+	if (!routeLock || !before || !after || !oldCount || !newCount ||
+	    oldCount > 64 || newCount > 64) return false;
+	for (size_t i = 0; i < oldCount; ++i)
+		if (!acpi_pci_gsi_allowed(before[i].gsi)) return false;
+	for (size_t i = 0; i < newCount; ++i)
+		if (!acpi_pci_gsi_allowed(after[i].gsi)) return false;
+	auto state = IOSimpleLockLockDisableInterrupt(routeLock);
+	bool ok = linkFixtureThread == current_thread() && !pciReservationsReady &&
+	    pciLinkHold.begin(before, (unsigned)oldCount, after, (unsigned)newCount, pciGsiQuiescent);
+	IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+	return ok;
+}
+
+extern "C" bool
+pear_irq_link_finish(uint32_t outcome)
+{
+	if (!routeLock || outcome > 2) return false;
+	auto state = IOSimpleLockLockDisableInterrupt(routeLock);
+	// The fixture's resources are synthetic: never publish them as device
+	// routes. Real firmware assignments are reserved by the caller next.
+	bool ok = linkFixtureThread == current_thread() && !pciReservationsReady &&
+	    pciLinkHold.finish(static_cast<PearIrqOutcome>(outcome),
+	        [](const PearPciIrqRequest *, unsigned) {});
+	IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+	if (ok) IOLog("PearPlatformExpert: link fixture hold %s\n",
+	    outcome == 0 ? "committed" : outcome == 1 ? "rolled back" : "quarantined");
+	return ok;
+}
 
 #include "PearAmlRuntime.inc"
 
@@ -562,6 +738,10 @@ IOReturn
 PearPlatformExpert::callPlatformFunction(const char *name, bool wait, void *owner,
     void *vectorArg, void *addressArg, void *sequenceArg)
 {
+	if (name && !strcmp(name, "PearReservePCIRoutes")) {
+		return reservePciRoutes(static_cast<PearPciIrqRequest *>(owner), (uintptr_t)vectorArg,
+		    (uintptr_t)addressArg == 1);
+	}
 	if (name && !strcmp(name, "PearRegisterPCIHotplug")) {
 		if (!owner || !vectorArg) return kIOReturnBadArgument;
 		// Only the non-unloadable boot PCI provider registers these callbacks.
@@ -591,13 +771,15 @@ PearPlatformExpert::callPlatformFunction(const char *name, bool wait, void *owne
 	}
 	auto *vector = static_cast<uint32_t *>(vectorArg);
 	auto *sequence = static_cast<uint64_t *>(sequenceArg);
+	if (allocate) reapIrVectors();
 	auto state = IOSimpleLockLockDisableInterrupt(routeLock);
 	if (allocate) {
 		unsigned apic = cpu_to_lapic[boot_cpu_id];
 		auto *req = message ? static_cast<MsiMessage *>(addressArg) : nullptr;
 		// Require an exact requester (including validated PCIe paths) and
-		// coverage by the firmware's single segment-zero DRHD.
-		bool sourceOk = !pearIr || irCovers(req);
+		// coverage by the firmware's remapping domain.
+		auto *unit = pearIr ? irSelect(req) : nullptr;
+		bool sourceOk = !pearIr || unit;
 		if (addressArg && sourceOk && apic < 255 && lapic_interrupt_base == LAPIC_DEFAULT_INTERRUPT_BASE) {
 			for (unsigned i = 0; i < vectorCount; ++i) {
 				auto &route = routes[i];
@@ -605,8 +787,9 @@ PearPlatformExpert::callPlatformFunction(const char *name, bool wait, void *owne
 					uint32_t addr = 0xfee00000U | (apic << 12), data = firstVector + i;
 					*vector = firstVector + i;
 					if (pearIr) {
-						programIr((uint8_t)*vector, apic, (uint16_t)req->requester, true);
-						pear_ir_msi((uint8_t)*vector, &addr, &data);
+						uint8_t handle;
+						if (!allocateIr(unit, (uint8_t)*vector, apic, (uint16_t)req->requester, &handle)) break;
+						pear_ir_msi(handle, &addr, &data);
 					}
 					route.owner = owner;
 					*sequence = route.sequence;

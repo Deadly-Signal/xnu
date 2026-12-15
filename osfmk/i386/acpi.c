@@ -859,6 +859,34 @@ pear_fixed_port(const FADT_DESCRIPTOR *fadt, uint32_t legacy, size_t gas_offset,
 	return true;
 }
 
+/* The resident AML owner may read only a validated, naturally aligned
+ * four-byte SystemIO PM timer. Never grant writes or generic MMIO access. */
+uint16_t
+acpi_get_pm_timer_port(void)
+{
+	uint64_t rsdp = efi_get_rsdp_physaddr();
+	const FADT_DESCRIPTOR *fadt = rsdp ?
+	    (const FADT_DESCRIPTOR *)acpi_find_table(rsdp, FADT_SIG) : NULL;
+	uint16_t port = 0;
+	if (!fadt || fadt->Length < 116 || fadt->PmTmLen != 4 ||
+	    (((const uint8_t *)fadt)[114] & 0x10) ||
+	    !pear_fixed_port(fadt, fadt->V1_PmTmrBlk,
+	        __builtin_offsetof(FADT_DESCRIPTOR, XPmTmrBlk), 4, 3, &port) ||
+	    !port || (port & 3)) return 0;
+	// A malformed FADT must not grant access to SCI status, command or EC ports.
+	struct pear_sci_info sci;
+	if (!acpi_get_fixed_sci(&sci)) return 0;
+	const uint16_t ports[] = {sci.event[0], sci.event[1], sci.control[0],
+	    sci.control[1], sci.gpe[0], sci.gpe[1], sci.smi_command, 0x62, 0x66,
+	    0xcc0, 0xcc4, 0xcc8, 0xcd0};
+	const unsigned lengths[] = {4,4,2,2,sci.gpe_length[0],sci.gpe_length[1],
+	    1,1,1,4,4,4,4};
+	for (unsigned i = 0; i < sizeof(ports) / sizeof(ports[0]); ++i)
+		if (ports[i] && lengths[i] && port < ports[i] + lengths[i] &&
+		    ports[i] < port + 4U) return 0;
+	return port;
+}
+
 int
 acpi_get_fixed_sci(struct pear_sci_info *info)
 {

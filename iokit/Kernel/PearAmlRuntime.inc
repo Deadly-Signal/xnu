@@ -28,6 +28,7 @@ bool pear_aml_pci_read(uint16_t segment, uint8_t bus, uint8_t dev, uint8_t fn, u
 	return pciConfigRead(segment, bus, dev, fn, reg, value);
 }
 static bool ecPortOwner;
+static uint16_t amlPmTimer;
 static uint8_t ecGpeMask[32];
 bool pear_aml_ec_gpe_allowed(uint8_t number)
 {
@@ -74,6 +75,11 @@ void pear_aml_delay(uint32_t us)
 // driver quiescence, the selected bridge and the exact single-slot mask.
 bool pear_aml_port(uint16_t port, unsigned width, bool write, uint32_t *value)
 {
+	if (!value) return false;
+	if (!write && width == 4 && amlPmTimer && port == amlPmTimer) {
+		*value = inl(port);
+		return true;
+	}
 	if (width != 4 || (write ? (port != 0xcd0 && port != 0xcc8) : (port != 0xcc0 && port != 0xcc4))) {
 		IOLog("PearAML: refused SystemIO port=0x%x width=%u write=%u\n", port, width, write);
 		return false;
@@ -91,6 +97,8 @@ static bool pear_aml_start(bool enableEC)
 	if (!chosen) return false;
 	auto *tables = OSDynamicCast(OSData, chosen->getProperty("pearOS,aml-tables"));
 	ecPortOwner = enableEC;
+	amlPmTimer = acpi_get_pm_timer_port();
+	if (amlPmTimer) IOLog("PearAML: read-only FADT PM timer port=0x%x\n", amlPmTimer);
 	if (tables) pearVm = pear_vm_create(tables->getBytesNoCopy(), tables->getLength(), enableEC);
 	if (!pearVm) ecPortOwner = false;
 	chosen->release();
