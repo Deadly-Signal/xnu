@@ -3,6 +3,12 @@
 
 #include <stdint.h>
 
+// Release proof passed as addressArg to PearReleaseMSI/PearReleaseINTx only
+// after the PCI provider stopped every producer, disabled bus mastering and
+// masked MSI/MSI-X/INTx with config readback. It authorizes recycling the
+// retired IRTE index; a release without it leaves the index permanently dead.
+#define PEAR_PCI_QUIESCE_PROOF ((void *)0x5043495155494553ULL)
+
 // Synchronous boot-time PCI provider ABI: a rejected route has flags set
 // to UINT32_MAX. No allocation or hardware access in this policy helper.
 struct PearPciIrqRequest {
@@ -18,6 +24,19 @@ pear_pci_irq_validate_batch(PearPciIrqRequest *batch, bool *permitted, unsigned 
 struct PearPciLinkChange {
 	uint8_t source[68];
 	PearPciIrqRequest before, after;
+};
+
+// Synchronous pre-publication platform call "PearUpdatePCILinks": owner
+// points to this request; the other three arguments must be null. The scanner
+// keeps all PCI sources masked until the call returns, including on failure.
+// Only success replaces routes with the committed complete batch.
+struct PearPciLinkUpdate {
+	PearPciIrqRequest *routes;
+	uint32_t count;
+	const PearPciLinkChange *changes;
+	uint32_t changeCount;
+	bool completePreflight;
+	bool (*rcba)(uint64_t address, bool write, uint16_t *value);
 };
 
 static inline bool

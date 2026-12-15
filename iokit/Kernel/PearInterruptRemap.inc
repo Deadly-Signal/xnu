@@ -2,13 +2,22 @@
 // Included by the x86 platform expert after IOAPIC discovery. The Rust
 // controller owns register sequencing and queued IEC invalidation.
 extern "C" {
-void *pear_ir_start(void *, void *, uint64_t, void *, uint64_t, void *, uint64_t, uint8_t);
-bool pear_ir_program(void *, uint8_t, uint8_t, uint8_t, uint16_t, bool);
+void *pear_ir_start(void *, void *, uint64_t, void *, uint64_t, void *, uint64_t, uint8_t, bool);
+bool pear_ir_program(void *, uint8_t, uint8_t, uint32_t, uint16_t, uint8_t, bool);
 void pear_ir_msi(uint8_t, uint32_t *, uint32_t *);
 void pear_ir_ioapic(uint8_t, uint8_t, uint32_t, uint32_t *, uint32_t *);
+// Defined by osfmk/i386/lapic_native.c. The VT-d table mode must match the
+// local APIC mode selected before the platform expert starts.
+extern boolean_t is_x2apic;
 }
+// `requester` is always the endpoint's own BDF for DMAR domain selection.
+// `source`/`sourceType` describe the identity an IRTE verifies: either the
+// exact requester (1) or an inclusive bus range (2) for a PCIe-to-PCI bridge.
 struct MsiMessage {
-	uint32_t segment, requester, address, data;
+	uint32_t segment, requester;
+	uint16_t source;
+	uint8_t sourceType, reserved;
+	uint32_t address, data;
 	const uint16_t *ancestors;
 };
 constexpr unsigned maxIrDomains = 8;
@@ -16,8 +25,10 @@ struct IrDomain {
 	uint64_t base;
 	uint16_t segment;
 	bool includeAll;
-	unsigned count, nextIndex;
+	unsigned count, nextIndex, freeCount;
 	uint8_t scopes[255][4];
+	uint8_t free[256];
+	bool used[256];
 	void *unit;
 };
 static IrDomain irDomains[maxIrDomains];
@@ -25,14 +36,25 @@ static unsigned irDomainCount;
 static bool pearIr;
 static IrDomain *irRouteUnits[vectorCount];
 static uint8_t irRouteIndex[vectorCount];
-// Independent entry indices are never recycled: a stale PCI message to a
-// retired handle cannot hit a different route. IEC drain plus a target CPU
-// IRR/ISR check permits recycling the LAPIC vector itself.
+// Retired entry indices are recycled only after authenticated source
+// quiescence; unproven handles stay permanently invalid. IEC drain plus a
+// target CPU IRR/ISR check permits reclaiming the LAPIC vector itself.
 static bool retiredVectors[vectorCount];
 
 static IrDomain *irSelect(const MsiMessage *req)
 {
-	if (!req || !req->ancestors || req->segment > 0xffff || req->requester > 0xffff) return nullptr;
+	if (!req || !req->ancestors || req->segment > 0xffff || req->requester > 0xffff ||
+	    req->reserved) return nullptr;
+	// Only an exact requester or the endpoint bus itself may be verified.
+	// The latter is the bounded PCIe-to-PCI bridge alias; never accept a
+	// wider range or one that could cover an unrelated bus.
+	const unsigned requesterBus = req->requester >> 8;
+	if (req->sourceType == 1) {
+		if (req->source == 0xffff) return nullptr;
+	} else if (req->sourceType == 2) {
+		if ((req->source >> 8) != requesterBus || (req->source & 0xff) != requesterBus)
+			return nullptr;
+	} else return nullptr;
 	IrDomain *explicitUnit = nullptr, *fallback = nullptr;
 	unsigned best = 0;
 	for (unsigned i = 0; i < irDomainCount; ++i) {
@@ -64,12 +86,21 @@ static IrDomain *irSelect(const MsiMessage *req)
 	return selected;
 }
 
-static bool allocateIr(IrDomain *domain, uint8_t vector, unsigned apic,
-    uint16_t requester, uint8_t *handle)
+static bool allocateIr(IrDomain *domain, uint8_t vector, uint32_t apic,
+    uint16_t source, uint8_t sourceType, uint8_t *handle)
 {
-	if (!domain || domain->nextIndex >= 256) return false;
-	uint8_t entry = (uint8_t)domain->nextIndex++;
-	if (!pear_ir_program(domain->unit, entry, vector, (uint8_t)apic, requester, true))
+	if (!domain || (sourceType != 1 && sourceType != 2)) return false;
+	uint8_t entry;
+	if (domain->freeCount) {
+		entry = domain->free[--domain->freeCount];
+	} else if (domain->nextIndex < 256) {
+		entry = (uint8_t)domain->nextIndex++;
+	} else {
+		return false;
+	}
+	if (domain->used[entry]) panic("PearVTd: duplicate interrupt entry");
+	domain->used[entry] = true;
+	if (!pear_ir_program(domain->unit, entry, vector, apic, source, sourceType, true))
 		panic("PearVTd: interrupt entry/cache invalidation failed (vector %x)", vector);
 	irRouteUnits[vector - firstVector] = domain;
 	irRouteIndex[vector - firstVector] = entry;
@@ -77,11 +108,19 @@ static bool allocateIr(IrDomain *domain, uint8_t vector, unsigned apic,
 	return true;
 }
 
-static void retireIr(unsigned index)
+// A retired index is recyclable only when the PCI provider has authenticated
+// that the endpoint can no longer emit interrupts: every producer stopped,
+// bus mastering disabled, MSI/MSI-X disabled (or INTx masked), and the config
+// state read back. An IE invalidation alone does not prove that. Handles
+// retired without that proof stay permanently invalid.
+static void retireIr(unsigned index, bool sourceQuiesced)
 {
 	auto *domain = irRouteUnits[index];
-	if (!domain || !pear_ir_program(domain->unit, irRouteIndex[index], 0, 0, 0, false))
+	if (!domain || !pear_ir_program(domain->unit, irRouteIndex[index], 0, 0, 0, 0, false))
 		panic("PearVTd: interrupt retirement/cache invalidation failed");
+	uint8_t entry = irRouteIndex[index];
+	domain->used[entry] = false;
+	if (sourceQuiesced && domain->freeCount < 256) domain->free[domain->freeCount++] = entry;
 	irRouteUnits[index] = nullptr;
 	retiredVectors[index] = true;
 }
@@ -109,7 +148,7 @@ static void reapIrVectors()
 	if (pearIr) (void)mp_cpus_call(cpu_to_cpumask(boot_cpu_id), SYNC, reapIrVectorsOnBootCpu, nullptr);
 }
 
-static void *startIrUnit(uint64_t base, uint8_t width)
+static void *startIrUnit(uint64_t base, uint8_t width, bool extended)
 {
 	auto *registers = reinterpret_cast<void *>(ml_io_map(base, 4096));
 	void *table = IOMallocAligned(4096, 4096);
@@ -123,7 +162,8 @@ static void *startIrUnit(uint64_t base, uint8_t width)
 	uint64_t tablePa = ml_vtophys((vm_offset_t)table);
 	uint64_t queuePa = ml_vtophys((vm_offset_t)queue);
 	uint64_t completionPa = ml_vtophys((vm_offset_t)completion);
-	auto *unit = pear_ir_start(registers, table, tablePa, queue, queuePa, completion, completionPa, width);
+	auto *unit = pear_ir_start(registers, table, tablePa, queue, queuePa, completion,
+	    completionPa, width, extended);
 	if (!unit) panic("PearVTd: interrupt-remapping activation failed");
 	return unit;
 }
@@ -201,7 +241,8 @@ static void startVtd()
 		}
 	}
 	for (unsigned i = 0; i < count; ++i)
-		irDomains[i].unit = startIrUnit(irDomains[i].base, (uint8_t)width);
+		irDomains[i].unit = startIrUnit(irDomains[i].base, (uint8_t)width,
+		    is_x2apic != FALSE);
 	for (unsigned i = 0; i < ioapicCount; ++i)
 		ioapics[i].irUnit = &irDomains[ioDomain[i]];
 	irDomainCount = count;

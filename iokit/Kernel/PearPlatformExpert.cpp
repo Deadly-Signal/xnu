@@ -158,6 +158,16 @@ static PearPciIrqHold pciLinkHold;
 static thread_t linkFixtureThread;
 using PearIch9Pirq = bool (*)(uint8_t, bool, uint8_t *);
 static PearIch9Pirq ich9Pirq;
+// The scanner lends this callback only for a synchronous, pre-publication
+// transaction. A quarantined hold never grants chipset write authority.
+using PearQ35Rcba = bool (*)(uint64_t, bool, uint16_t *);
+static PearQ35Rcba q35Rcba;
+static thread_t q35LinkThread;
+static bool q35WriteEnabled;
+static uint16_t q35Saved[2];
+static uint8_t q35Old[2], q35New[2], q35Owned;
+static bool q35Inject, q35Injected;
+static int q35FirstMoved = -1;
 
 static IoApic *controllerForGsi(uint32_t gsi)
 {
@@ -216,6 +226,179 @@ static bool runLinkFixture(bool completePreflight, PearIch9Pirq pirq)
 
 extern "C" bool pear_vm_verify_links(const uint8_t *, size_t, const uint8_t *, size_t,
     const PearPciIrqRequest *, uint8_t *, size_t);
+extern "C" uint32_t pear_vm_q35_update(const uint8_t *, size_t, const uint8_t *, size_t,
+    const PearPciIrqRequest *, const PearPciIrqRequest *, const PearPciLinkChange *, size_t);
+
+// This opt-in operation runs before any PCI nub exists. The caller must
+// retain source masking even after failure; a quarantine is boot-lifetime.
+static IOReturn updatePciLinks(PearPciLinkUpdate *request)
+{
+	if (!routeLock || !request || !request->routes || !request->changes ||
+	    !request->rcba || !request->completePreflight || !request->count ||
+	    request->count > 256 || !request->changeCount || request->changeCount > 2)
+		return kIOReturnBadArgument;
+	auto *chosen = IORegistryEntry::fromPath("IODeviceTree:/chosen");
+	if (!chosen) return kIOReturnUnsupported;
+	auto *tables = OSDynamicCast(OSData, chosen->getProperty("pearOS,aml-tables"));
+	auto *sources = OSDynamicCast(OSData, chosen->getProperty("pearOS,pci-intx-source"));
+	auto *firmware = OSDynamicCast(OSData, chosen->getProperty("pearOS,pci-intx-routes"));
+	if (!tables || !sources || !firmware || sources->getLength() != request->count * 68 ||
+	    firmware->getLength() != request->count * 12) {
+		chosen->release();
+		return kIOReturnUnsupported;
+	}
+	// The source identities and route records are parallel. Do not let a
+	// stale or reordered caller batch acquire authority over different links.
+	const auto *records = static_cast<const uint8_t *>(firmware->getBytesNoCopy());
+	for (unsigned i = 0; i < request->count; ++i) {
+		const auto *r = records + i * 12;
+		uint32_t gsi = uint32_t(r[8]) | (uint32_t(r[9]) << 8) |
+		    (uint32_t(r[10]) << 16) | (uint32_t(r[11]) << 24);
+		if (r[7] || request->routes[i].gsi != gsi || request->routes[i].flags != r[6]) {
+			IOLog("PearPlatformExpert: Q35 update rejected stale route %u\n", i);
+			chosen->release();
+			return kIOReturnUnsupported;
+		}
+	}
+	unsigned inject = 0;
+	PE_parse_boot_argn("pear_q35_link_inject", &inject, sizeof(inject));
+	if (inject > 1) { chosen->release(); return kIOReturnBadArgument; }
+	// The supported Q35 fixture maps these two AML links to the two INTA
+	// selector fields. Reject arbitrary firmware paths and selector values.
+	uint8_t owned = 0, oldSelector[2] = {}, newSelector[2] = {};
+	for (unsigned i = 0; i < request->changeCount; ++i) {
+		const auto &c = request->changes[i];
+		const char *names[2] = {"\\_SB_.AL29", "\\_SB_.AL28"};
+		int index = -1;
+		for (unsigned j = 0; j < 2; ++j) {
+			size_t n = strlen(names[j]);
+			if (!memcmp(c.source, names[j], n) && c.source[n] == 0) index = j;
+		}
+		if (index < 0 || (owned & (1U << index)) || c.before.gsi < 16 ||
+		    c.before.gsi > 23 || c.after.gsi < 16 || c.after.gsi > 23) {
+			chosen->release();
+			return kIOReturnUnsupported;
+		}
+		owned |= 1U << index;
+		oldSelector[index] = c.before.gsi - 16;
+		newSelector[index] = c.after.gsi - 16;
+	}
+	if (inject && (owned != 3 || oldSelector[0] == newSelector[0] ||
+	    oldSelector[1] == newSelector[1])) {
+		IOLog("PearPlatformExpert: Q35 fixture requires two changed links\n");
+		chosen->release();
+		return kIOReturnUnsupported;
+	}
+	// AML namespace evaluation runs synchronously on this kernel thread.
+	// Keep the full staged batch off its limited stack.
+	struct StagedBatch {
+		PearPciIrqRequest *routes;
+		size_t size;
+		~StagedBatch() { if (routes) IOFree(routes, size); }
+	} batch = {nullptr, request->count * sizeof(PearPciIrqRequest)};
+	batch.routes = static_cast<PearPciIrqRequest *>(IOMallocZero(batch.size));
+	if (!batch.routes) { chosen->release(); return kIOReturnNoMemory; }
+	auto *staged = batch.routes;
+	const auto *sourceBytes = static_cast<const uint8_t *>(sources->getBytesNoCopy());
+	if (!pear_pci_irq_stage_links(request->routes, sourceBytes, request->count,
+	    request->changes, request->changeCount, staged)) {
+		chosen->release();
+		return kIOReturnUnsupported;
+	}
+	for (unsigned i = 0; i < request->count; ++i)
+		if (!acpi_pci_gsi_allowed(request->routes[i].gsi) || !acpi_pci_gsi_allowed(staged[i].gsi)) {
+			chosen->release();
+			return kIOReturnUnsupported;
+		}
+	auto state = IOSimpleLockLockDisableInterrupt(routeLock);
+	bool held = !pciReservationsReady && !linkFixtureThread && !q35LinkThread &&
+	    pciLinkHold.beginLinks(request->routes, sourceBytes, request->count,
+	        request->changes, request->changeCount, staged, pciGsiQuiescent);
+	if (held) {
+		q35LinkThread = current_thread();
+		q35Rcba = request->rcba;
+		q35Owned = owned;
+		q35Inject = inject == 1;
+		q35Injected = false;
+		q35FirstMoved = -1;
+		for (unsigned i = 0; i < 2; ++i) {
+			q35Old[i] = oldSelector[i];
+			q35New[i] = newSelector[i];
+		}
+	}
+	IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+	if (!held) { chosen->release(); return kIOReturnBusy; }
+	if (inject) IOLog("PearPlatformExpert: Q35 fixture: staged hold acquired\n");
+	bool readback = true;
+	for (unsigned i = 0; i < 2; ++i) {
+		if (!(owned & (1U << i))) continue;
+		readback &= request->rcba(0xfed1f144ULL + 2 * i, false, &q35Saved[i]);
+		readback &= (q35Saved[i] & 7) == oldSelector[i];
+	}
+	uint32_t outcome = readback ? pear_vm_q35_update(
+	    static_cast<const uint8_t *>(tables->getBytesNoCopy()), tables->getLength(),
+	    sourceBytes, request->count, request->routes, staged,
+	    request->changes, request->changeCount) : 1;
+	if (outcome > 2) outcome = 2;
+	if (inject && readback) {
+		// Never release the hold between the injected failure and retry.
+		// Confirm actual chipset restoration independently of AML _CRS.
+		bool restored = outcome == 1 && q35Injected && q35FirstMoved >= 0;
+		for (unsigned i = 0; i < 2; ++i) {
+			uint16_t value = 0;
+			if (!request->rcba(0xfed1f144ULL + 2 * i, false, &value) ||
+			    value != q35Saved[i]) restored = false;
+		}
+		q35Inject = false;
+		q35WriteEnabled = false;
+		if (restored) {
+			IOLog("PearPlatformExpert: Q35 fixture: rollback verified\n");
+			outcome = pear_vm_q35_update(
+			    static_cast<const uint8_t *>(tables->getBytesNoCopy()), tables->getLength(),
+			    sourceBytes, request->count, request->routes, staged,
+			    request->changes, request->changeCount);
+			// The fixture proves both phases or retains the union.
+			if (outcome != 0) outcome = 2;
+		} else {
+			IOLog("PearPlatformExpert: Q35 fixture: rollback failed; quarantining\n");
+			outcome = 2;
+		}
+	}
+	// Independently verify the complete register words, including unowned
+	// pins, before accepting either a commit or a rollback.
+	for (unsigned i = 0; readback && i < 2; ++i) {
+		if (!(owned & (1U << i))) continue;
+		uint16_t value = 0;
+		uint16_t expected = (q35Saved[i] & ~7U) |
+		    (outcome == 0 ? newSelector[i] : oldSelector[i]);
+		if (!request->rcba(0xfed1f144ULL + 2 * i, false, &value) || value != expected)
+			outcome = 2;
+	}
+	state = IOSimpleLockLockDisableInterrupt(routeLock);
+	q35WriteEnabled = false;
+	q35Inject = false;
+	q35Rcba = nullptr;
+	q35LinkThread = nullptr;
+	const bool finished = pciLinkHold.finish(static_cast<PearIrqOutcome>(outcome),
+	    [&](const PearPciIrqRequest *routes, unsigned n) {
+		    if (outcome != 0) return;
+		    for (unsigned i = 0; i < n; ++i) {
+			    auto *io = controllerForGsi(routes[i].gsi);
+			    io->pciReservations[routes[i].gsi - io->base] = (uint8_t)routes[i].flags;
+			    request->routes[i] = routes[i];
+		    }
+		    pciReservationsReady = true;
+	    });
+	IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+	if (inject && outcome == 0 && finished)
+		IOLog("PearPlatformExpert: Q35 fixture: retry committed\n");
+	else if (inject)
+		IOLog("PearPlatformExpert: Q35 fixture: failed (outcome %u, finished %u)\n",
+		    outcome, finished ? 1U : 0U);
+	chosen->release();
+	return finished && outcome == 0 ? kIOReturnSuccess :
+	    outcome == 2 || !finished ? kIOReturnAborted : kIOReturnUnsupported;
+}
 
 // New loader snapshots let XNU independently verify each link assignment
 // in an isolated read-only AML namespace. Legacy boots without a snapshot
@@ -296,6 +479,8 @@ IOReturn intxOperation(const char *name, void *owner, void *vectorArg,
 	const bool generic = isa || sci || !strcmp(name, "PearAllocateFilterINTx");
 	const bool allocate = generic || !strcmp(name, "PearAllocateINTx");
 	const bool release = !strcmp(name, "PearReleaseINTx");
+	const bool sourceQuiesced = release && requestArg == PEAR_PCI_QUIESCE_PROOF;
+	if (release && requestArg && !sourceQuiesced) return kIOReturnBadArgument;
 	auto *vector = static_cast<uint32_t *>(vectorArg);
 	auto *sequence = static_cast<uint64_t *>(sequenceArg);
 	IntxRequest normalized = {};
@@ -319,7 +504,7 @@ IOReturn intxOperation(const char *name, void *owner, void *vectorArg,
 	if (allocate) reapIrVectors();
 	auto state = IOSimpleLockLockDisableInterrupt(routeLock);
 	if (allocate) {
-		unsigned apic = cpu_to_lapic[boot_cpu_id];
+		uint32_t apic = (uint32_t)cpu_to_lapic[boot_cpu_id];
 		unsigned index = vectorCount;
 		IoApic *controller = controllerForGsi(request->gsi);
 		bool existing = false;
@@ -332,7 +517,8 @@ IOReturn intxOperation(const char *name, void *owner, void *vectorArg,
 				return kIOReturnUnsupported;
 			}
 		}
-		if (controller && apic < 255 && lapic_interrupt_base == LAPIC_DEFAULT_INTERRUPT_BASE) {
+		if (controller && apic != UINT32_MAX && (pearIr || apic <= 0xff) &&
+		    lapic_interrupt_base == LAPIC_DEFAULT_INTERRUPT_BASE) {
 			for (unsigned i = 0; i < vectorCount; ++i) {
 				if (intxLines[i].controller && intxLines[i].gsi == request->gsi) {
 					index = i;
@@ -362,11 +548,12 @@ IOReturn intxOperation(const char *name, void *owner, void *vectorArg,
 						}
 						uint32_t lo = (1U << 16) | ((request->flags & 1) ? (1U << 15) : 0) |
 						    ((request->flags & 2) ? (1U << 13) : 0) | (firstVector + index);
-						uint32_t hi = apic << 24;
+						uint32_t hi = pearIr ? 0 : (apic << 24);
 						if (pearIr) {
 							uint8_t vector = firstVector + index;
 							uint8_t handle;
-							if (!allocateIr(static_cast<IrDomain *>(controller->irUnit), vector, apic, controller->requester, &handle)) {
+							if (!allocateIr(static_cast<IrDomain *>(controller->irUnit), vector,
+							    apic, controller->requester, 1, &handle)) {
 								line.controller = nullptr;
 								break;
 							}
@@ -418,7 +605,7 @@ IOReturn intxOperation(const char *name, void *owner, void *vectorArg,
 				// Drain the masked source into the LAPIC; the next allocation
 				// can reap its vector after checking IRR and ISR.
 				if (line.flags & 1) line.controller->registers[0x40 / 4] = line.gsi - line.controller->base;
-				retireIr(index);
+				retireIr(index, sourceQuiesced);
 			}
 			line.controller = nullptr;
 		}
@@ -442,6 +629,54 @@ IOReturn intxOperation(const char *name, void *owner, void *vectorArg,
 }
 
 } // namespace
+
+extern "C" bool
+pear_irq_q35_arm(void)
+{
+	if (!routeLock) return false;
+	auto state = IOSimpleLockLockDisableInterrupt(routeLock);
+	bool ok = q35LinkThread == current_thread() && pciLinkHold.held() &&
+	    !pciReservationsReady && q35Rcba;
+	if (ok) q35WriteEnabled = true;
+	IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+	return ok;
+}
+
+extern "C" bool
+pear_aml_q35_rcba(uint64_t address, bool write, uint16_t *value)
+{
+	if (!routeLock || !value) return false;
+	auto state = IOSimpleLockLockDisableInterrupt(routeLock);
+	const bool held = q35LinkThread == current_thread() && pciLinkHold.held() &&
+	    !pciReservationsReady;
+	auto callback = held ? q35Rcba : nullptr;
+	int index = address == 0xfed1f144ULL ? 0 : address == 0xfed1f146ULL ? 1 : -1;
+	if (write && (index < 0 || !(q35Owned & (1U << index)) || !q35WriteEnabled ||
+	    (*value & ~7U) != (q35Saved[index] & ~7U) ||
+	    ((*value & 7) != q35Old[index] && (*value & 7) != q35New[index])))
+		callback = nullptr;
+	bool forward = callback && write && index >= 0 && q35Old[index] != q35New[index] &&
+	    (*value & 7) == q35New[index];
+	bool suppress = q35Inject && !q35Injected && forward &&
+	    q35FirstMoved >= 0 && q35FirstMoved != index;
+	if (suppress) q35Injected = true;
+	IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+	// The provider validates chipset identity, the enabled RCBA address,
+	// register ownership and readback. Never call it under routeLock.
+	if (!callback) return false;
+	if (suppress) {
+		IOLog("PearPlatformExpert: Q35 fixture: suppressed second forward write\n");
+		return true;
+	}
+	bool ok = callback(address, write, value);
+	if (ok && q35Inject && forward && q35FirstMoved < 0) {
+		uint16_t actual = 0;
+		// Count the first move only if an independent hardware read proves it.
+		if (callback(address, false, &actual) && actual == *value)
+			q35FirstMoved = index;
+	}
+	return ok;
+}
 
 extern "C" bool
 pear_aml_ich9_pirq(uint8_t reg, bool write, uint8_t *value)
@@ -773,6 +1008,10 @@ IOReturn
 PearPlatformExpert::callPlatformFunction(const char *name, bool wait, void *owner,
     void *vectorArg, void *addressArg, void *sequenceArg)
 {
+	if (name && !strcmp(name, "PearUpdatePCILinks")) {
+		if (vectorArg || addressArg || sequenceArg) return kIOReturnBadArgument;
+		return updatePciLinks(static_cast<PearPciLinkUpdate *>(owner));
+	}
 	if (name && !strcmp(name, "PearReservePCIRoutes")) {
 		return reservePciRoutes(static_cast<PearPciIrqRequest *>(owner), (uintptr_t)vectorArg,
 		    (uintptr_t)addressArg == 1, reinterpret_cast<PearIch9Pirq>(sequenceArg));
@@ -804,26 +1043,32 @@ PearPlatformExpert::callPlatformFunction(const char *name, bool wait, void *owne
 	if (!routeLock || !owner || !vectorArg || (!release && !sequenceArg)) {
 		return kIOReturnBadArgument;
 	}
+	const bool sourceQuiesced = release && addressArg == PEAR_PCI_QUIESCE_PROOF;
+	if (release && addressArg && !sourceQuiesced) return kIOReturnBadArgument;
 	auto *vector = static_cast<uint32_t *>(vectorArg);
 	auto *sequence = static_cast<uint64_t *>(sequenceArg);
 	if (allocate) reapIrVectors();
 	auto state = IOSimpleLockLockDisableInterrupt(routeLock);
 	if (allocate) {
-		unsigned apic = cpu_to_lapic[boot_cpu_id];
+		uint32_t apic = (uint32_t)cpu_to_lapic[boot_cpu_id];
 		auto *req = message ? static_cast<MsiMessage *>(addressArg) : nullptr;
-		// Require an exact requester (including validated PCIe paths) and
-		// coverage by the firmware's remapping domain.
+		// Require an endpoint identity usable for DMAR domain selection and
+		// a validated source-verification identity. A bus-range alias is
+		// accepted only for the endpoint's own bus.
 		auto *unit = pearIr ? irSelect(req) : nullptr;
 		bool sourceOk = !pearIr || unit;
-		if (addressArg && sourceOk && apic < 255 && lapic_interrupt_base == LAPIC_DEFAULT_INTERRUPT_BASE) {
+		if (addressArg && sourceOk && apic != UINT32_MAX &&
+		    (pearIr || apic <= 0xff) && lapic_interrupt_base == LAPIC_DEFAULT_INTERRUPT_BASE) {
 			for (unsigned i = 0; i < vectorCount; ++i) {
 				auto &route = routes[i];
 				if (!route.owner && !intxLines[i].controller && !retiredVectors[i]) {
-					uint32_t addr = 0xfee00000U | (apic << 12), data = firstVector + i;
+					uint32_t addr = pearIr ? 0 : (0xfee00000U | ((apic & 0xff) << 12));
+					uint32_t data = firstVector + i;
 					*vector = firstVector + i;
 					if (pearIr) {
 						uint8_t handle;
-						if (!allocateIr(unit, (uint8_t)*vector, apic, (uint16_t)req->requester, &handle)) break;
+						if (!allocateIr(unit, (uint8_t)*vector, apic,
+						    req->source, req->sourceType, &handle)) break;
 						pear_ir_msi(handle, &addr, &data);
 					}
 					route.owner = owner;
@@ -845,7 +1090,7 @@ PearPlatformExpert::callPlatformFunction(const char *name, bool wait, void *owne
 	}
 	Route *route = &routes[index];
 	if (release) {
-		if (pearIr) retireIr(index);
+		if (pearIr) retireIr(index, sourceQuiesced);
 		route->owner = nullptr;
 		IOSimpleLockUnlockEnableInterrupt(routeLock, state);
 		thread_wakeup((event_t)route);
