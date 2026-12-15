@@ -137,6 +137,20 @@ public:
 		return true;
 	}
 
+	// Build and reserve the exact full batch together while the caller holds
+	// routeLock. The output is scratch until finish(Committed); on failure
+	// neither this hold nor the caller's original routes are changed.
+	template<typename Eligible>
+	bool beginLinks(const PearPciIrqRequest *routes, const uint8_t *sources,
+	    unsigned count, const PearPciLinkChange *changes, unsigned changeCount,
+	    PearPciIrqRequest *staged, Eligible eligible)
+	{
+		if (state != State::Idle ||
+		    !pear_pci_irq_stage_links(routes, sources, count, changes, changeCount, staged))
+			return false;
+		return begin(routes, count, staged, count, eligible);
+	}
+
 	bool blocks(uint32_t gsi) const
 	{
 		if (state == State::Idle) return false;
