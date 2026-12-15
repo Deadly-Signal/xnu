@@ -766,10 +766,14 @@ vstart(vm_offset_t boot_args_start)
 		kasan_reserve_memory(kernelBootArgs);
 #endif
 
+		DBG("pearBoot: entering early PE_init_platform\n");
 		PE_init_platform(FALSE, kernelBootArgs);
+		DBG("pearBoot: early PE_init_platform complete\n");
 		postcode(PE_INIT_PLATFORM_D);
 
+		DBG("pearBoot: entering Idle_PTs_init\n");
 		Idle_PTs_init();
+		DBG("pearBoot: Idle_PTs_init complete\n");
 		postcode(VSTART_IDLE_PTS_INIT);
 
 #if KASAN
@@ -853,6 +857,7 @@ i386_init(void)
 
 	kernel_debug_string_early("i386_init");
 	pstate_trace();
+	DBG("pearBoot: entering kernel_startup_bootstrap\n");
 
 #if CONFIG_MCA
 	/* Initialize machine-check handling */
@@ -863,6 +868,7 @@ i386_init(void)
 
 	kernel_debug_string_early("kernel_startup_bootstrap");
 	kernel_startup_bootstrap();
+	DBG("pearBoot: kernel_startup_bootstrap complete\n");
 
 	/*
 	 * Initialize the timer callout world
@@ -870,6 +876,7 @@ i386_init(void)
 	timer_call_init();
 
 	cpu_init();
+	DBG("pearBoot: cpu_init complete\n");
 
 	postcode(CPU_INIT_D);
 
