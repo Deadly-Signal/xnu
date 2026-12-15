@@ -23,6 +23,8 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOUserClient.h>
+#include <pearos/pear_hid.h>
 extern "C" {
 #include <i386/lapic.h>
 #include <i386/mp.h>
@@ -43,8 +45,22 @@ vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 
 extern "C" bool pear_vm_link_fixture(void);
 extern "C" bool pear_vm_ich9_link_fixture(const void *, size_t);
+extern "C" void pear_ps2_keyboard_hid_event(uint16_t, uint16_t, int32_t);
 
 #define super IOPlatformExpert
+
+class PearHIDUserClient : public IOUserClient {
+	OSDeclareDefaultStructors(PearHIDUserClient);
+
+public:
+	bool initWithTask(task_t, void *, UInt32, OSDictionary *) override;
+	bool start(IOService *) override;
+	IOReturn externalMethod(uint32_t, IOExternalMethodArguments *,
+	    IOExternalMethodDispatch * = NULL, OSObject * = NULL,
+	    void * = NULL) override;
+};
+
+OSDefineMetaClassAndStructors(PearHIDUserClient, IOUserClient)
 
 class PearPlatformExpert : public IOPlatformExpert {
 	OSDeclareDefaultStructors(PearPlatformExpert);
@@ -65,6 +81,9 @@ struct Route {
 };
 Route routes[LAPIC_DEFAULT_INTERRUPT_BASE - firstVector];
 IOSimpleLock *routeLock;
+IOSimpleLock *hidEventLock;
+PearHIDEvent hidEvents[kPearHIDEventCapacity];
+uint64_t hidNextSequence = 1;
 constexpr unsigned vectorCount = sizeof(routes) / sizeof(routes[0]);
 constexpr unsigned maxIoApics = 8;
 constexpr unsigned maxShared = 8;
@@ -108,6 +127,55 @@ struct FilterRequest {
 	pear_irq_filter_t filter;
 	void *context;
 };
+
+IOReturn
+readHIDEvents(uint64_t afterSequence, PearHIDEventBatch *batch)
+{
+	if (!batch || !hidEventLock) {
+		return kIOReturnNotReady;
+	}
+	*batch = {};
+	auto state = IOSimpleLockLockDisableInterrupt(hidEventLock);
+	const uint64_t newest = hidNextSequence - 1;
+	if (afterSequence > newest) {
+		IOSimpleLockUnlockEnableInterrupt(hidEventLock, state);
+		return kIOReturnBadArgument;
+	}
+	const uint64_t oldest = newest >= kPearHIDEventCapacity
+	    ? newest - kPearHIDEventCapacity + 1 : 1;
+	uint64_t sequence = afterSequence + 1;
+	if (sequence < oldest) {
+		batch->flags |= kPearHIDBatchOverflow;
+		sequence = oldest;
+		batch->nextSequence = oldest - 1;
+	} else {
+		batch->nextSequence = afterSequence;
+	}
+	while (sequence <= newest && batch->count < kPearHIDBatchCapacity) {
+		const PearHIDEvent &event =
+		    hidEvents[(sequence - 1) % kPearHIDEventCapacity];
+		if (event.sequence != sequence) {
+			batch->flags |= kPearHIDBatchOverflow;
+			break;
+		}
+		batch->events[batch->count++] = event;
+		batch->nextSequence = sequence++;
+	}
+	IOSimpleLockUnlockEnableInterrupt(hidEventLock, state);
+	return kIOReturnSuccess;
+}
+
+IOReturn
+pearHIDReadEvents(OSObject *target, void *,
+    IOExternalMethodArguments *arguments)
+{
+	if (!OSDynamicCast(PearHIDUserClient, target) || !arguments ||
+	    !arguments->scalarInput || !arguments->structureOutput) {
+		return kIOReturnBadArgument;
+	}
+	return readHIDEvents(arguments->scalarInput[0],
+	    (PearHIDEventBatch *)arguments->structureOutput);
+}
 
 uint32_t ioRead(IoApic *io, uint32_t reg)
 {
@@ -630,6 +698,69 @@ IOReturn intxOperation(const char *name, void *owner, void *vectorArg,
 
 } // namespace
 
+extern "C" void
+pear_hid_publish_event(const PearHIDEvent *input)
+{
+	if (!input || !hidEventLock ||
+	    (input->type < kPearHIDKey || input->type > kPearHIDButton) ||
+	    input->source == 0) {
+		return;
+	}
+	auto state = IOSimpleLockLockDisableInterrupt(hidEventLock);
+	PearHIDEvent event = *input;
+	event.sequence = hidNextSequence++;
+	if (hidNextSequence == 0) {
+		hidNextSequence = 1;
+	}
+	event.timestamp = mach_absolute_time();
+	event.reserved = 0;
+	hidEvents[(event.sequence - 1) % kPearHIDEventCapacity] = event;
+	IOSimpleLockUnlockEnableInterrupt(hidEventLock, state);
+}
+
+bool
+PearHIDUserClient::initWithTask(task_t owningTask, void *securityID,
+    UInt32 type, OSDictionary *properties)
+{
+	if (owningTask != kernel_task &&
+	    clientHasPrivilege(securityID, kIOClientPrivilegeLocalUser) !=
+	        kIOReturnSuccess) {
+		return false;
+	}
+	return IOUserClient::initWithTask(owningTask, securityID, type, properties);
+}
+
+bool
+PearHIDUserClient::start(IOService *provider)
+{
+	if (!provider || !OSDynamicCast(PearPlatformExpert, provider) ||
+	    !IOService::start(provider)) {
+		return false;
+	}
+	return true;
+}
+
+IOReturn
+PearHIDUserClient::externalMethod(uint32_t selector,
+    IOExternalMethodArguments *arguments, IOExternalMethodDispatch *,
+    OSObject *, void *)
+{
+	static IOExternalMethodDispatch dispatch[] = {
+		{
+			.function = pearHIDReadEvents,
+			.checkScalarInputCount = 1,
+			.checkStructureInputSize = 0,
+			.checkScalarOutputCount = 0,
+			.checkStructureOutputSize = sizeof(PearHIDEventBatch),
+		},
+	};
+	if (selector != kPearHIDReadEventsSelector || !arguments) {
+		return kIOReturnBadArgument;
+	}
+	return IOUserClient::externalMethod(selector, arguments,
+	    &dispatch[kPearHIDReadEventsSelector], this, NULL);
+}
+
 extern "C" bool
 pear_irq_q35_arm(void)
 {
@@ -1017,6 +1148,19 @@ PearPlatformExpert::callPlatformFunction(const char *name, bool wait, void *owne
 	if (!routeLock) {
 		return kIOReturnNotReady;
 	}
+	if (name && !strcmp(name, "PearHIDSubmitEvent")) {
+		const PearHIDEvent *event = static_cast<const PearHIDEvent *>(owner);
+		if (!event) {
+			return kIOReturnBadArgument;
+		}
+		if (event->type == kPearHIDKey &&
+		    event->usagePage == kPearHIDKeyboardPage) {
+			pear_ps2_keyboard_hid_event(event->usagePage, event->code,
+			    event->value);
+		}
+		pear_hid_publish_event(event);
+		return kIOReturnSuccess;
+	}
 	if (name && !strcmp(name, "PearUpdatePCILinks")) {
 		if (vectorArg || addressArg || sequenceArg) return kIOReturnBadArgument;
 		return updatePciLinks(static_cast<PearPciLinkUpdate *>(owner));
@@ -1140,8 +1284,11 @@ PearPlatformExpert::start(IOService *provider)
 	}
 
 	setProperty("pearos,platform", "generic-x86");
+	setProperty("IOUserClientClass", "PearHIDUserClient");
+	setProperty("pearos,hid-service", kOSBooleanTrue);
 	routeLock = IOSimpleLockAlloc();
-	if (!routeLock) {
+	hidEventLock = IOSimpleLockAlloc();
+	if (!routeLock || !hidEventLock) {
 		return false;
 	}
 	discoverIoApics();

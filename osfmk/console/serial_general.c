@@ -41,7 +41,6 @@
 
 #if defined(__x86_64__)
 #include <i386/pear_ps2_keyboard.h>
-static bool ps2_keyboard_active;
 #endif
 
 extern void cons_cinput(char ch);               /* The BSD routine that gets characters */
@@ -62,10 +61,8 @@ serial_keyboard_init(void)
 	/* Keyboard input is independent of the active output sink and UART. */
 	bool serial_input = (serialmode & SERIALMODE_INPUT) != 0;
 #if defined(__x86_64__)
-	ps2_keyboard_active = pear_ps2_keyboard_init();
-	if (!serial_input && !ps2_keyboard_active) {
-		return;
-	}
+	(void)pear_ps2_keyboard_init();
+	/* The same poll thread drains VirtIO/HID input even without an i8042. */
 #else
 	if (!serial_input) {
 		return;
@@ -107,9 +104,7 @@ serial_keyboard_poll(void)
 		}
 	}
 #if defined(__x86_64__)
-	if (ps2_keyboard_active) {
-		pear_ps2_keyboard_poll();
-	}
+	pear_ps2_keyboard_poll();
 #endif
 
 	clock_interval_to_deadline(16, 1000000, &next); /* Get time of pop */
