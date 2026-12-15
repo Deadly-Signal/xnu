@@ -10,6 +10,59 @@ struct PearPciIrqRequest {
 };
 static_assert(sizeof(PearPciIrqRequest) == 8, "PCI IRQ reservation ABI");
 
+static inline void
+pear_pci_irq_validate_batch(PearPciIrqRequest *batch, bool *permitted, unsigned count);
+
+// Each route's 68-byte source is the canonical AML path and little-endian
+// resource index from the loader. A change covers all users of that identity.
+struct PearPciLinkChange {
+	uint8_t source[68];
+	PearPciIrqRequest before, after;
+};
+
+static inline bool
+pear_pci_irq_stage_links(const PearPciIrqRequest *routes, const uint8_t *sources,
+    unsigned count, const PearPciLinkChange *changes, unsigned changeCount,
+    PearPciIrqRequest *staged)
+{
+	if (!routes || !sources || !changes || !staged || !count || count > 256 ||
+	    !changeCount || changeCount > 64 || routes == staged) return false;
+	bool used[64] = {};
+	for (unsigned i = 0; i < changeCount; ++i) {
+		const auto &change = changes[i];
+		// Fixed GSIs have no link to program. Both assignments must be
+		// level-triggered and use only defined electrical flag bits.
+		if (change.source[0] != '\\' || change.before.flags > 7 ||
+		    !(change.before.flags & 1) || change.after.flags > 7 ||
+		    !(change.after.flags & 1)) return false;
+		for (unsigned j = 0; j < i; ++j)
+			if (!__builtin_memcmp(change.source, changes[j].source, 68)) return false;
+	}
+	for (unsigned i = 0; i < count; ++i) {
+		staged[i] = routes[i];
+		const uint8_t *identity = sources + i * 68;
+		for (unsigned j = 0; j < changeCount; ++j) {
+			const auto &change = changes[j];
+			if (__builtin_memcmp(identity, change.source, 68)) continue;
+			if (routes[i].gsi != change.before.gsi || routes[i].flags != change.before.flags)
+				return false;
+			staged[i] = change.after;
+			used[j] = true;
+			break;
+		}
+	}
+	for (unsigned j = 0; j < changeCount; ++j)
+		if (!used[j]) return false;
+	// Evaluate the whole proposed routing set, including unchanged links,
+	// before a hold or any chipset write can be attempted.
+	bool permitted[256] = {};
+	for (unsigned i = 0; i < count; ++i) permitted[i] = true;
+	pear_pci_irq_validate_batch(staged, permitted, count);
+	for (unsigned i = 0; i < count; ++i)
+		if (!permitted[i]) return false;
+	return true;
+}
+
 // A GSI is a single physical line, regardless of the PCI segment. Reject
 // the entire conflicting group rather than picking one firmware route and
 // allowing another device on the same wire to retain a contradictory mode.
