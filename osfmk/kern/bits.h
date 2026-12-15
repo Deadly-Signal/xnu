@@ -114,7 +114,8 @@ bit_rol64(uint64_t bitmap, uint n)
 inline static int
 bit_first(uint64_t bitmap)
 {
-	return 63 - __builtin_clzg(bitmap, 64);
+	/* Keep zero's sentinel explicit for compilers without the generic builtin. */
+	return bitmap ? 63 - __builtin_clzll(bitmap) : -1;
 }
 
 
@@ -143,7 +144,8 @@ bit_next(uint64_t bitmap, int previous_bit)
 inline static int
 lsb_first(uint64_t bitmap)
 {
-	return __builtin_ctzg(bitmap, -1);
+	/* ctz builtins are undefined for zero, so preserve the -1 sentinel. */
+	return bitmap ? __builtin_ctzll(bitmap) : -1;
 }
 
 /* Returns the least significant '1' bit that is more significant than previous_bit,

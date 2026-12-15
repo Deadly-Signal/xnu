@@ -1008,6 +1008,15 @@ IOReturn
 PearPlatformExpert::callPlatformFunction(const char *name, bool wait, void *owner,
     void *vectorArg, void *addressArg, void *sequenceArg)
 {
+	/*
+	 * Boot kexts can start matching on another thread before this platform's
+	 * start() has created the route lock. Do not dereference a null lock from
+	 * `PearRegisterPCIHotplug` or an early reservation probe; the caller can
+	 * retry once platform bring-up completes.
+	 */
+	if (!routeLock) {
+		return kIOReturnNotReady;
+	}
 	if (name && !strcmp(name, "PearUpdatePCILinks")) {
 		if (vectorArg || addressArg || sequenceArg) return kIOReturnBadArgument;
 		return updatePciLinks(static_cast<PearPciLinkUpdate *>(owner));
