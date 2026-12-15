@@ -42,6 +42,7 @@ vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 #include "PearCPU.h"
 
 extern "C" bool pear_vm_link_fixture(void);
+extern "C" bool pear_vm_ich9_link_fixture(const void *, size_t);
 
 #define super IOPlatformExpert
 
@@ -155,6 +156,8 @@ void discoverIoApics()
 static bool pciReservationsReady;
 static PearPciIrqHold pciLinkHold;
 static thread_t linkFixtureThread;
+using PearIch9Pirq = bool (*)(uint8_t, bool, uint8_t *);
+static PearIch9Pirq ich9Pirq;
 
 static IoApic *controllerForGsi(uint32_t gsi)
 {
@@ -177,27 +180,35 @@ static bool pciGsiQuiescent(uint32_t gsi)
 	return true;
 }
 
-static bool runLinkFixture(bool completePreflight)
+static bool runLinkFixture(bool completePreflight, PearIch9Pirq pirq)
 {
 	unsigned enabled = 0;
 	PE_parse_boot_argn("pear_aml_link_test", &enabled, sizeof(enabled));
 	if (enabled != 1) return true;
-	if (!completePreflight) return false;
+	if (!completePreflight || !pirq) return false;
 	auto state = IOSimpleLockLockDisableInterrupt(routeLock);
 	if (pciReservationsReady || linkFixtureThread || pciLinkHold.active()) {
 		IOSimpleLockUnlockEnableInterrupt(routeLock, state);
 		return false;
 	}
 	linkFixtureThread = current_thread();
+	ich9Pirq = pirq;
 	IOSimpleLockUnlockEnableInterrupt(routeLock, state);
 	// No AML or allocating Rust code under the route spinlock.
 	bool ok = pear_vm_link_fixture();
+	if (ok) {
+		auto *chosen = IORegistryEntry::fromPath("IODeviceTree:/chosen");
+		auto *tables = chosen ? OSDynamicCast(OSData, chosen->getProperty("pearOS,aml-tables")) : nullptr;
+		ok = tables && pear_vm_ich9_link_fixture(tables->getBytesNoCopy(), tables->getLength());
+		if (chosen) chosen->release();
+	}
 	state = IOSimpleLockLockDisableInterrupt(routeLock);
 	if (pciLinkHold.active()) {
 		(void)pciLinkHold.finish(PearIrqOutcome::Quarantine,
 		    [](const PearPciIrqRequest *, unsigned) {});
 		ok = false;
 	}
+	ich9Pirq = nullptr;
 	linkFixtureThread = nullptr;
 	IOSimpleLockUnlockEnableInterrupt(routeLock, state);
 	return ok;
@@ -232,10 +243,11 @@ static bool verifyPciLinks(const PearPciIrqRequest *batch, unsigned count, bool 
 // One boot-lifetime reservation batch, before the PCI provider publishes any
 // nubs. The policy is evaluated before acquiring the interrupt spinlock;
 // controller state and conflicting allocations are checked under that lock.
-static IOReturn reservePciRoutes(PearPciIrqRequest *batch, uintptr_t count, bool completePreflight)
+static IOReturn reservePciRoutes(PearPciIrqRequest *batch, uintptr_t count, bool completePreflight,
+    PearIch9Pirq pirq)
 {
 	if (!routeLock || !batch || !count || count > 256) return kIOReturnBadArgument;
-	if (!runLinkFixture(completePreflight)) return kIOReturnUnsupported;
+	if (!runLinkFixture(completePreflight, pirq)) return kIOReturnUnsupported;
 	bool permitted[256] = {};
 	for (unsigned i = 0; i < count; ++i)
 		permitted[i] = acpi_pci_gsi_allowed(batch[i].gsi) != 0;
@@ -431,10 +443,34 @@ IOReturn intxOperation(const char *name, void *owner, void *vectorArg,
 
 } // namespace
 
-// This owner is reachable only from the explicit isolated-link fixture
-// before PCI publication. The old/new union blocks other kernel allocators
-// while Rust executes _SRS. Actual firmware routing needs an additional
-// verified route-publication adapter and a chipset-specific writable owner.
+extern "C" bool
+pear_aml_ich9_pirq(uint8_t reg, bool write, uint8_t *value)
+{
+	// The callback is temporary and only the synchronous boot fixture owns it.
+	auto state = IOSimpleLockLockDisableInterrupt(routeLock);
+	const bool held = linkFixtureThread == current_thread() && pciLinkHold.active() &&
+	    !pciReservationsReady && (reg == 0x68 || reg == 0x69);
+	auto callback = held ? ich9Pirq : nullptr;
+	IOSimpleLockUnlockEnableInterrupt(routeLock, state);
+	if (!callback || !value) return false;
+	if (!write) return callback(reg, false, value);
+	uint8_t old;
+	if (!callback(reg, false, &old)) return false;
+	if (old == *value) return true;
+	// PIRQ writes affect the legacy PIC independently of the held APIC
+	// inputs. Refuse to move either an unmasked old or new PIC input.
+	const uint16_t mask = inb(0x21) | (inb(0xa1) << 8);
+	auto masked = [mask](uint8_t pirq) { return (pirq & 0x80) || (mask & (1U << (pirq & 15))); };
+	if (!masked(old) || !masked(*value)) {
+		IOLog("PearAML: ICH9 PIRQ write denied: PIC mask 0x%x, route 0x%x -> 0x%x\n", mask, old, *value);
+		return false;
+	}
+	return callback(reg, true, value);
+}
+
+// The boot link fixtures borrow the old/new IOAPIC union while Rust
+// executes _SRS. Neither synthetic links nor ICH9 PIC links are eligible
+// for publication in the APIC routing table.
 extern "C" bool
 pear_irq_link_begin(const PearPciIrqRequest *before, size_t oldCount,
     const PearPciIrqRequest *after, size_t newCount)
@@ -457,8 +493,7 @@ pear_irq_link_finish(uint32_t outcome)
 {
 	if (!routeLock || outcome > 2) return false;
 	auto state = IOSimpleLockLockDisableInterrupt(routeLock);
-	// The fixture's resources are synthetic: never publish them as device
-	// routes. Real firmware assignments are reserved by the caller next.
+	// Reserve the independently verified APIC assignments in the caller.
 	bool ok = linkFixtureThread == current_thread() && !pciReservationsReady &&
 	    pciLinkHold.finish(static_cast<PearIrqOutcome>(outcome),
 	        [](const PearPciIrqRequest *, unsigned) {});
@@ -740,7 +775,7 @@ PearPlatformExpert::callPlatformFunction(const char *name, bool wait, void *owne
 {
 	if (name && !strcmp(name, "PearReservePCIRoutes")) {
 		return reservePciRoutes(static_cast<PearPciIrqRequest *>(owner), (uintptr_t)vectorArg,
-		    (uintptr_t)addressArg == 1);
+		    (uintptr_t)addressArg == 1, reinterpret_cast<PearIch9Pirq>(sequenceArg));
 	}
 	if (name && !strcmp(name, "PearRegisterPCIHotplug")) {
 		if (!owner || !vectorArg) return kIOReturnBadArgument;
