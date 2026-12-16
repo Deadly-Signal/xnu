@@ -82,6 +82,7 @@ struct Route {
 Route routes[LAPIC_DEFAULT_INTERRUPT_BASE - firstVector];
 IOSimpleLock *routeLock;
 IOSimpleLock *hidEventLock;
+bool platformReady;
 PearHIDEvent hidEvents[kPearHIDEventCapacity];
 uint64_t hidNextSequence = 1;
 constexpr unsigned vectorCount = sizeof(routes) / sizeof(routes[0]);
@@ -1139,11 +1140,18 @@ IOReturn
 PearPlatformExpert::callPlatformFunction(const char *name, bool wait, void *owner,
     void *vectorArg, void *addressArg, void *sequenceArg)
 {
+	// PCI's kmod entrypoint precedes this service's start(). Its asynchronous
+	// scanner uses this gate so route reservation and nub publication begin
+	// only after the complete platform bring-up sequence has returned ready.
+	if (name && !strcmp(name, "PearPlatformReady")) {
+		return __atomic_load_n(&platformReady, __ATOMIC_ACQUIRE) ?
+		    kIOReturnSuccess : kIOReturnNotReady;
+	}
 	/*
 	 * Boot kexts can start matching on another thread before this platform's
 	 * start() has created the route lock. Do not dereference a null lock from
-	 * `PearRegisterPCIHotplug` or an early reservation probe; the caller can
-	 * retry once platform bring-up completes.
+	 * an early platform-function request; the PCI scanner waits on the
+	 * readiness gate above before issuing route reservations or registration.
 	 */
 	if (!routeLock) {
 		return kIOReturnNotReady;
@@ -1305,6 +1313,10 @@ PearPlatformExpert::start(IOService *provider)
 		return false;
 	}
 	startFixedSci();
+	// PCI enumeration must not publish device nubs until VT-d, IOAPIC routes,
+	// CPU bring-up and the optional SCI service are all ready. The PCI kext's
+	// worker waits on this acquire/release readiness gate before reserving IRQs.
+	__atomic_store_n(&platformReady, true, __ATOMIC_RELEASE);
 
 	return true;
 }
