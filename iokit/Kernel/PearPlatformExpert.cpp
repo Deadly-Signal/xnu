@@ -62,6 +62,15 @@ public:
 
 OSDefineMetaClassAndStructors(PearHIDUserClient, IOUserClient)
 
+class PearHIDService : public IOService {
+	OSDeclareDefaultStructors(PearHIDService);
+
+public:
+	bool start(IOService *provider) override;
+};
+
+OSDefineMetaClassAndStructors(PearHIDService, IOService)
+
 class PearPlatformExpert : public IOPlatformExpert {
 	OSDeclareDefaultStructors(PearPlatformExpert);
 
@@ -71,6 +80,18 @@ public:
 };
 
 OSDefineMetaClassAndStructors(PearPlatformExpert, IOPlatformExpert)
+
+bool
+PearHIDService::start(IOService *provider)
+{
+	if (!OSDynamicCast(PearPlatformExpert, provider) ||
+	    !IOService::start(provider)) {
+		return false;
+	}
+	setProperty("IOUserClientClass", "PearHIDUserClient");
+	setProperty("pearos,hid-service", kOSBooleanTrue);
+	return true;
+}
 
 namespace {
 // External IDT entries above the syscall gates and below the local APIC range.
@@ -723,8 +744,16 @@ bool
 PearHIDUserClient::initWithTask(task_t owningTask, void *securityID,
     UInt32 type, OSDictionary *properties)
 {
+	/*
+	 * Normal desktop sessions are owned by the local console user. During
+	 * early boot, launchd starts WindowServer as root before a console-user
+	 * record exists, so also permit an administrator to open this read-only
+	 * event client.
+	 */
 	if (owningTask != kernel_task &&
 	    clientHasPrivilege(securityID, kIOClientPrivilegeLocalUser) !=
+	        kIOReturnSuccess &&
+	    clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) !=
 	        kIOReturnSuccess) {
 		return false;
 	}
@@ -734,7 +763,7 @@ PearHIDUserClient::initWithTask(task_t owningTask, void *securityID,
 bool
 PearHIDUserClient::start(IOService *provider)
 {
-	if (!provider || !OSDynamicCast(PearPlatformExpert, provider) ||
+	if (!provider || !OSDynamicCast(PearHIDService, provider) ||
 	    !IOService::start(provider)) {
 		return false;
 	}
@@ -1292,8 +1321,6 @@ PearPlatformExpert::start(IOService *provider)
 	}
 
 	setProperty("pearos,platform", "generic-x86");
-	setProperty("IOUserClientClass", "PearHIDUserClient");
-	setProperty("pearos,hid-service", kOSBooleanTrue);
 	routeLock = IOSimpleLockAlloc();
 	hidEventLock = IOSimpleLockAlloc();
 	if (!routeLock || !hidEventLock) {
@@ -1317,6 +1344,21 @@ PearPlatformExpert::start(IOService *provider)
 	// CPU bring-up and the optional SCI service are all ready. The PCI kext's
 	// worker waits on this acquire/release readiness gate before reserving IRQs.
 	__atomic_store_n(&platformReady, true, __ATOMIC_RELEASE);
+
+	// Publish a dedicated registry service for userspace HID clients. The
+	// platform expert itself is a boot-time root and is not a reliable public
+	// matching target across IORegistry planes.
+	PearHIDService *hidService = new PearHIDService;
+	if (!hidService || !hidService->init() ||
+	    !hidService->attach(this) || !hidService->start(this)) {
+		IOLog("PearPlatformExpert: failed to publish PearHIDService\n");
+		if (hidService) {
+			hidService->release();
+		}
+		return false;
+	}
+	hidService->registerService();
+	hidService->release();
 
 	return true;
 }

@@ -4919,6 +4919,7 @@ is_io_connect_unmap_memory_from_task
 	IOOptionBits        options = 0;
 	IOMemoryDescriptor * memory = NULL;
 	IOMemoryMap *       map;
+	bool                localMap;
 
 	CHECK( IOUserClient, connection, client );
 
@@ -4929,40 +4930,80 @@ is_io_connect_unmap_memory_from_task
 	IOStatisticsClientCall();
 
 	client->ipcEnter(client->defaultLocking ? kIPCLockWrite : kIPCLockNone);
-	err = client->clientMemoryForType((UInt32) memory_type, &options, &memory );
-
-	if (memory && (kIOReturnSuccess == err)) {
-		options = (options & ~kIOMapUserOptionsMask)
-		    | kIOMapAnywhere | kIOMapReference;
-
-		map = memory->createMappingInTask( from_task, address, options );
-		memory->release();
-		if (map) {
-			IOLockLock( gIOObjectPortLock);
-			if (client->mappings) {
-				client->mappings->removeObject( map);
+	/*
+	 * A local mapping is already retained in the client mapping set. Find and
+	 * release that exact object instead of asking clientMemoryForType() for a
+	 * new descriptor: the descriptor can have changed since a display mode
+	 * switch, while the old virtual mapping still has to be unmapped.
+	 */
+	localMap = from_task == current_task() && !client->sharedInstance;
+	map = NULL;
+	if (localMap) {
+		OSCollectionIterator *iter = NULL;
+		IOLockLock(gIOObjectPortLock);
+		if (client->mappings) {
+			iter = OSCollectionIterator::withCollection(client->mappings);
+		}
+		while (iter) {
+			IOMemoryMap *candidate =
+			    OSDynamicCast(IOMemoryMap, iter->getNextObject());
+			if (!candidate) {
+				break;
 			}
-			IOLockUnlock( gIOObjectPortLock);
+			if (candidate->getAddress() == address &&
+			    candidate->getAddressTask() == from_task) {
+				candidate->retain();
+				map = candidate;
+				break;
+			}
+		}
+		if (iter) {
+			iter->release();
+		}
+		if (map && client->mappings) {
+			client->mappings->removeObject(map);
+		}
+		IOLockUnlock(gIOObjectPortLock);
+		err = map ? kIOReturnSuccess : kIOReturnBadArgument;
+	} else {
+		err = client->clientMemoryForType((UInt32) memory_type, &options, &memory);
+		if (memory && (kIOReturnSuccess == err)) {
+			options = (options & ~kIOMapUserOptionsMask)
+			    | kIOMapAnywhere | kIOMapReference;
 
-			mach_port_name_t name = 0;
-			bool is_shared_instance_or_from_current_task = from_task != current_task() || client->sharedInstance;
-			if (is_shared_instance_or_from_current_task) {
-				name = IOMachPort::makeSendRightForTask( from_task, map, IKOT_IOKIT_OBJECT );
-				map->release();
+			map = memory->createMappingInTask(from_task, address, options);
+			memory->release();
+			if (!map) {
+				err = kIOReturnBadArgument;
 			}
+		}
+	}
 
-			if (name) {
-				map->userClientUnmap();
-				err = iokit_mod_send_right( from_task, name, -2 );
-				err = kIOReturnSuccess;
-			} else {
-				IOMachPort::releasePortForObject( map, IKOT_IOKIT_OBJECT );
-			}
-			if (!is_shared_instance_or_from_current_task) {
-				map->release();
-			}
+	if (map) {
+		IOLockLock(gIOObjectPortLock);
+		if (client->mappings) {
+			client->mappings->removeObject(map);
+		}
+		IOLockUnlock(gIOObjectPortLock);
+
+		mach_port_name_t name = 0;
+		bool is_shared_instance_or_from_current_task =
+		    from_task != current_task() || client->sharedInstance;
+		if (is_shared_instance_or_from_current_task) {
+			name = IOMachPort::makeSendRightForTask(
+			    from_task, map, IKOT_IOKIT_OBJECT);
+			map->release();
+		}
+
+		if (name) {
+			map->userClientUnmap();
+			err = iokit_mod_send_right(from_task, name, -2);
+			err = kIOReturnSuccess;
 		} else {
-			err = kIOReturnBadArgument;
+			IOMachPort::releasePortForObject(map, IKOT_IOKIT_OBJECT);
+		}
+		if (!is_shared_instance_or_from_current_task) {
+			map->release();
 		}
 	}
 
