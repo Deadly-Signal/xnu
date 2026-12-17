@@ -24,6 +24,8 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOUserClient.h>
+#include <IOKit/IOKitKeys.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <pearos/pear_hid.h>
 extern "C" {
 #include <i386/lapic.h>
@@ -35,6 +37,7 @@ extern "C" {
 #include <kern/sched_prim.h>
 #include <kern/processor.h>
 #include <kern/thread.h>
+#include <uuid/uuid.h>
 #include <architecture/i386/pio.h>
 #include <pexpert/pexpert.h>
 // Private machine mapping API, used here by the in-kernel platform expert.
@@ -1318,6 +1321,35 @@ PearPlatformExpert::start(IOService *provider)
 	 * publishes the top-level device tree nubs. */
 	if (!super::start(provider)) {
 		return false;
+	}
+
+	/*
+	 * pearOS boots without Apple's NVRAM-controller kext, so the normal UUID
+	 * publication callback never runs. Publish the UEFI SMBIOS UUID directly:
+	 * XNU's generic generator hashes it through SHA1, whose crypto dispatch
+	 * is not initialized on this bare-kernel boot path.
+	 */
+	IORegistryEntry *platform =
+	    IORegistryEntry::fromPath("/efi/platform", gIODTPlane);
+	OSData *systemID = platform
+	    ? OSDynamicCast(OSData, platform->getProperty("system-id")) : nullptr;
+	if (systemID && systemID->getLength() == sizeof(uuid_t)) {
+		uuid_string_t uuidString;
+		uuid_unparse((const uint8_t *)systemID->getBytesNoCopy(), uuidString);
+		OSString *uuid = OSString::withCString(uuidString);
+		if (uuid) {
+			getProvider()->setProperty(kIOPlatformUUIDKey, uuid);
+			publishResource(kIOPlatformUUIDKey, uuid);
+			IOLog("PearPlatformExpert: published firmware platform UUID\n");
+			uuid->release();
+		} else {
+			IOLog("PearPlatformExpert: failed to format firmware platform UUID\n");
+		}
+	} else {
+		IOLog("PearPlatformExpert: firmware platform UUID unavailable\n");
+	}
+	if (platform) {
+		platform->release();
 	}
 
 	setProperty("pearos,platform", "generic-x86");
