@@ -170,7 +170,10 @@ rtc_timer_init(void)
 	/* See whether we can use the local apic in TSC-deadline mode */
 	if ((cpuid_features() & CPUID_FEATURE_TSCTMR)) {
 		TSC_deadline_timer = 1;
+		/* Keep the upstream switch and accept the hyphenated alias. */
 		PE_parse_boot_argn("TSC_deadline_timer", &TSC_deadline_timer,
+		    sizeof(TSC_deadline_timer));
+		PE_parse_boot_argn("tsc-deadline", &TSC_deadline_timer,
 		    sizeof(TSC_deadline_timer));
 		printf("TSC Deadline Timer supported %s enabled\n",
 		    TSC_deadline_timer ? "and" : "but not");

@@ -206,19 +206,40 @@ static lapic_ops_table_t legacy_ops = {
 
 boolean_t is_x2apic = FALSE;
 
+/* locore.s exports the 64-bit recovery stub without the "64" in proc_reg.h. */
+extern int wrmsr_carefully(uint32_t msr, uint64_t val);
+
+static boolean_t
+x2apic_try_enable(void)
+{
+	uint64_t base = rdmsr64(MSR_IA32_APIC_BASE);
+
+	if (base & MSR_IA32_APIC_BASE_EXTENDED) {
+		return TRUE;
+	}
+
+	/* A VMM may advertise x2APIC but fault on or ignore the mode switch. */
+	int error = wrmsr_carefully(MSR_IA32_APIC_BASE, base | MSR_IA32_APIC_BASE_EXTENDED);
+	uint64_t actual = rdmsr64(MSR_IA32_APIC_BASE);
+	if (error || !(actual & MSR_IA32_APIC_BASE_EXTENDED)) {
+		/* MMIO is safe only if the original enabled legacy APIC survived. */
+		if (actual != base || !(actual & MSR_IA32_APIC_BASE_ENABLE)) {
+			panic("Unexpected APIC_BASE after x2APIC switch: 0x%llx -> 0x%llx", base, actual);
+		}
+		kprintf("x2APIC enable failed: wrmsr=%d APIC_BASE=0x%llx\n", error, actual);
+		return FALSE;
+	}
+	kprintf("x2APIC mode enabled\n");
+	current_cpu_datap()->cpu_soft_apic_lvt_timer = (uint32_t)rdmsr64(LAPIC_MSR(LVT_TIMER));
+	return TRUE;
+}
+
 static void
 x2apic_init(void)
 {
-	uint32_t        lo;
-	uint32_t        hi;
-
-	rdmsr(MSR_IA32_APIC_BASE, lo, hi);
-	if ((lo & MSR_IA32_APIC_BASE_EXTENDED) == 0) {
-		lo |= MSR_IA32_APIC_BASE_EXTENDED;
-		wrmsr(MSR_IA32_APIC_BASE, lo, hi);
-		kprintf("x2APIC mode enabled\n");
-		rdmsr(LAPIC_MSR(LVT_TIMER), lo, hi);
-		current_cpu_datap()->cpu_soft_apic_lvt_timer = lo;
+	/* AP startup and resume must honor the mode already selected by the BSP. */
+	if (!x2apic_try_enable()) {
+		panic("Cannot restore selected x2APIC mode");
 	}
 }
 
@@ -403,6 +424,11 @@ lapic_init(void)
 		    is_x2apic ? "and will" : "but will not");
 	}
 
+	/* Only the BSP can fall back, before publishing the shared operations. */
+	if (is_x2apic && !x2apic_try_enable()) {
+		kprintf("Falling back to legacy xAPIC\n");
+		is_x2apic = FALSE;
+	}
 	lapic_ops = is_x2apic ? &x2apic_ops : &legacy_ops;
 
 	if (lapic_pbase != 0) {
@@ -415,7 +441,9 @@ lapic_init(void)
 		panic("Local APIC physical address was not set.");
 	}
 
-	LAPIC_INIT();
+	if (!is_x2apic) {
+		LAPIC_INIT();
+	}
 
 	kprintf("ID: 0x%x LDR: 0x%x\n", LAPIC_READ(ID), LAPIC_READ(LDR));
 	if ((LAPIC_READ(VERSION) & LAPIC_VERSION_MASK) < 0x14) {

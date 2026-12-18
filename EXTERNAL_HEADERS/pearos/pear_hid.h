@@ -62,6 +62,8 @@ enum {
 };
 
 enum {
+	/* Ordinary observers do not divert keyboard input from the console. */
+	kPearHIDDesktopConnection = 1,
 	kPearHIDReadEventsSelector = 0,
 };
 
@@ -69,7 +71,9 @@ enum {
 #ifdef __cplusplus
 extern "C" {
 #endif
-void pear_hid_publish_event(const PearHIDEvent *event);
+/* Returns whether the desktop owned the keyboard at publication time. */
+int pear_hid_publish_event(const PearHIDEvent *event);
+int pear_hid_keyboard_claimed(void);
 #ifdef __cplusplus
 }
 #endif

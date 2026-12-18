@@ -40,6 +40,8 @@ static uint8_t ps2_controller_config;
 static uint8_t ring[256];
 static unsigned int head, tail, dropped;
 static uint8_t hid_key_ring[256];
+/* The consumer can run after WindowServer exits. Keep the original route. */
+static bool hid_key_claimed[sizeof(hid_key_ring)];
 static unsigned int hid_key_head, hid_key_tail, hid_key_dropped;
 static unsigned int reported_irq;
 static uint8_t mouse_ring[256];
@@ -251,16 +253,16 @@ set1_to_hid_usage(uint8_t scan, bool extended)
 	}
 }
 
-static void
+static bool
 ps2_keyboard_publish(uint8_t byte)
 {
 	const bool extended = keymap.extended;
 	if (byte == 0xe0 || byte == 0xe1 || keymap.pause_remaining) {
-		return;
+		return pear_hid_keyboard_claimed();
 	}
 	const uint16_t usage = set1_to_hid_usage(byte & 0x7f, extended);
 	if (!usage) {
-		return;
+		return pear_hid_keyboard_claimed();
 	}
 	PearHIDEvent event = {
 		.type = kPearHIDKey,
@@ -269,11 +271,11 @@ ps2_keyboard_publish(uint8_t byte)
 		.source = kPearHIDSourcePS2Keyboard,
 		.value = (byte & 0x80) ? 0 : 1,
 	};
-	pear_hid_publish_event(&event);
+	return pear_hid_publish_event(&event);
 }
 
 void
-pear_ps2_keyboard_hid_event(uint16_t usagePage, uint16_t usage, int32_t value)
+pear_ps2_keyboard_hid_event(uint16_t usagePage, uint16_t usage, int32_t value, bool claimed)
 {
 	if (usagePage != kPearHIDKeyboardPage) {
 		return;
@@ -299,6 +301,7 @@ pear_ps2_keyboard_hid_event(uint16_t usagePage, uint16_t usage, int32_t value)
 			return;
 		}
 		hid_key_ring[write % sizeof(hid_key_ring)] = bytes[i];
+		hid_key_claimed[write % sizeof(hid_key_ring)] = claimed;
 		__atomic_store_n(&hid_key_head, write + 1, __ATOMIC_RELEASE);
 	}
 }
@@ -661,9 +664,14 @@ pear_ps2_keyboard_poll(void)
 			break;
 		}
 		uint8_t byte = hid_key_ring[read % sizeof(hid_key_ring)];
+		bool claimed = hid_key_claimed[read % sizeof(hid_key_ring)];
 		__atomic_store_n(&hid_key_tail, read + 1, __ATOMIC_RELEASE);
 		uint8_t chars[PEAR_PS2_MAX_BYTES];
 		unsigned int count = pear_ps2_decode(&virtio_keymap, byte, chars);
+		/* Keep tracking modifiers while the desktop owns translated input. */
+		if (claimed || pear_hid_keyboard_claimed()) {
+			continue;
+		}
 		for (unsigned int j = 0; j < count; ++j) {
 			cons_cinput((char)chars[j]);
 		}
@@ -719,9 +727,12 @@ pear_ps2_keyboard_poll(void)
 				continue;
 			}
 		}
-		ps2_keyboard_publish(byte);
+		bool claimed = ps2_keyboard_publish(byte);
 		uint8_t chars[PEAR_PS2_MAX_BYTES];
 		unsigned int count = pear_ps2_decode(&keymap, byte, chars);
+		if (claimed) {
+			continue;
+		}
 		for (unsigned int j = 0; j < count; ++j) {
 			cons_cinput((char)chars[j]);
 		}

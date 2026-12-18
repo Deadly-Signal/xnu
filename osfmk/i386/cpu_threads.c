@@ -236,6 +236,23 @@ initTopoParms(void)
 		cpuinfo->cpuid_cores_per_package =
 		    cpuinfo->cpuid_logical_per_package;
 	}
+	/*
+	 * MADT is the authoritative list of processors XNU must register. Some
+	 * VMM CPUID leaves describe only one vCPU even though the firmware table
+	 * exposes more. Model that malformed package conservatively as one core
+	 * per registered logical processor, keeping validation and CPU linking
+	 * consistent instead of panicking during platform startup.
+	 */
+	if (real_ncpus > 0 &&
+	    (cpuinfo->thread_count < (uint32_t)real_ncpus ||
+	    cpuinfo->cpuid_logical_per_package < (uint32_t)real_ncpus)) {
+		cpuinfo->core_count = (uint32_t)real_ncpus;
+		cpuinfo->thread_count = (uint32_t)real_ncpus;
+		cpuinfo->cpuid_cores_per_package = (uint32_t)real_ncpus;
+		cpuinfo->cpuid_logical_per_package = (uint32_t)real_ncpus;
+		kprintf("CPU topology: CPUID underreported MADT (%u); using one core per registered CPU\n",
+		    (uint32_t)real_ncpus);
+	}
 	PE_parse_boot_argn("-topo", &topo_dbg, sizeof(topo_dbg));
 
 	/*

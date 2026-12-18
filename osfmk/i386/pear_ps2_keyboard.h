@@ -5,5 +5,5 @@
 bool pear_ps2_keyboard_init(void);
 void pear_ps2_keyboard_poll(void);
 void pear_ps2_keyboard_hid_event(uint16_t usage_page, uint16_t usage,
-    int32_t value);
+    int32_t value, bool claimed);
 #endif

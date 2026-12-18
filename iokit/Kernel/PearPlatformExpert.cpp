@@ -48,14 +48,19 @@ vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 
 extern "C" bool pear_vm_link_fixture(void);
 extern "C" bool pear_vm_ich9_link_fixture(const void *, size_t);
-extern "C" void pear_ps2_keyboard_hid_event(uint16_t, uint16_t, int32_t);
+extern "C" void pear_ps2_keyboard_hid_event(uint16_t, uint16_t, int32_t, bool);
 
 #define super IOPlatformExpert
 
 class PearHIDUserClient : public IOUserClient {
 	OSDeclareDefaultStructors(PearHIDUserClient);
+	bool desktop;
+	void releaseKeyboard();
 
 public:
+	uint64_t firstSequence;
+	IOReturn clientClose() override;
+	void stop(IOService *) override;
 	bool initWithTask(task_t, void *, UInt32, OSDictionary *) override;
 	bool start(IOService *) override;
 	IOReturn externalMethod(uint32_t, IOExternalMethodArguments *,
@@ -106,6 +111,7 @@ struct Route {
 Route routes[LAPIC_DEFAULT_INTERRUPT_BASE - firstVector];
 IOSimpleLock *routeLock;
 IOSimpleLock *hidEventLock;
+PearHIDUserClient *keyboardOwner;
 bool platformReady;
 PearHIDEvent hidEvents[kPearHIDEventCapacity];
 uint64_t hidNextSequence = 1;
@@ -194,11 +200,14 @@ IOReturn
 pearHIDReadEvents(OSObject *target, void *,
     IOExternalMethodArguments *arguments)
 {
-	if (!OSDynamicCast(PearHIDUserClient, target) || !arguments ||
+	auto *client = OSDynamicCast(PearHIDUserClient, target);
+	if (!client || !arguments ||
 	    !arguments->scalarInput || !arguments->structureOutput) {
 		return kIOReturnBadArgument;
 	}
-	return readHIDEvents(arguments->scalarInput[0],
+	// Never replay console commands into a newly opened desktop session.
+	uint64_t after = arguments->scalarInput[0];
+	return readHIDEvents(after < client->firstSequence ? client->firstSequence : after,
 	    (PearHIDEventBatch *)arguments->structureOutput);
 }
 
@@ -723,13 +732,13 @@ IOReturn intxOperation(const char *name, void *owner, void *vectorArg,
 
 } // namespace
 
-extern "C" void
+extern "C" int
 pear_hid_publish_event(const PearHIDEvent *input)
 {
 	if (!input || !hidEventLock ||
 	    (input->type < kPearHIDKey || input->type > kPearHIDButton) ||
 	    input->source == 0) {
-		return;
+		return 0;
 	}
 	auto state = IOSimpleLockLockDisableInterrupt(hidEventLock);
 	PearHIDEvent event = *input;
@@ -740,7 +749,9 @@ pear_hid_publish_event(const PearHIDEvent *input)
 	event.timestamp = mach_absolute_time();
 	event.reserved = 0;
 	hidEvents[(event.sequence - 1) % kPearHIDEventCapacity] = event;
+	const int claimed = pear_hid_keyboard_claimed();
 	IOSimpleLockUnlockEnableInterrupt(hidEventLock, state);
+	return claimed;
 }
 
 bool
@@ -760,7 +771,15 @@ PearHIDUserClient::initWithTask(task_t owningTask, void *securityID,
 	        kIOReturnSuccess) {
 		return false;
 	}
+	desktop = type == kPearHIDDesktopConnection;
+	firstSequence = 0;
 	return IOUserClient::initWithTask(owningTask, securityID, type, properties);
+}
+
+extern "C" int
+pear_hid_keyboard_claimed(void)
+{
+	return __atomic_load_n(&keyboardOwner, __ATOMIC_ACQUIRE) != nullptr;
 }
 
 bool
@@ -770,7 +789,45 @@ PearHIDUserClient::start(IOService *provider)
 	    !IOService::start(provider)) {
 		return false;
 	}
+	if (desktop) {
+		// Serialize the handoff with event publication, not with UART input.
+		auto state = IOSimpleLockLockDisableInterrupt(hidEventLock);
+		PearHIDUserClient *expected = nullptr;
+		bool claimed = __atomic_compare_exchange_n(&keyboardOwner, &expected,
+		    this, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+		firstSequence = hidNextSequence - 1;
+		IOSimpleLockUnlockEnableInterrupt(hidEventLock, state);
+		if (!claimed) {
+			return false;
+		}
+		IOLog("PearHID: desktop acquired keyboard; UART remains independent\n");
+	}
 	return true;
+}
+
+void
+PearHIDUserClient::releaseKeyboard()
+{
+	PearHIDUserClient *expected = this;
+	if (__atomic_compare_exchange_n(&keyboardOwner, &expected, nullptr, false,
+	    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		IOLog("PearHID: keyboard returned to console\n");
+	}
+}
+
+IOReturn
+PearHIDUserClient::clientClose()
+{
+	releaseKeyboard();
+	terminate();
+	return kIOReturnSuccess;
+}
+
+void
+PearHIDUserClient::stop(IOService *provider)
+{
+	releaseKeyboard();
+	IOUserClient::stop(provider);
 }
 
 IOReturn
@@ -1193,12 +1250,12 @@ PearPlatformExpert::callPlatformFunction(const char *name, bool wait, void *owne
 		if (!event) {
 			return kIOReturnBadArgument;
 		}
+		const bool claimed = pear_hid_publish_event(event);
 		if (event->type == kPearHIDKey &&
 		    event->usagePage == kPearHIDKeyboardPage) {
 			pear_ps2_keyboard_hid_event(event->usagePage, event->code,
-			    event->value);
+			    event->value, claimed);
 		}
-		pear_hid_publish_event(event);
 		return kIOReturnSuccess;
 	}
 	if (name && !strcmp(name, "PearUpdatePCILinks")) {
