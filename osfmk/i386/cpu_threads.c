@@ -37,12 +37,6 @@
 #include <i386/pmCPU.h>
 #include <i386/bit_routines.h>
 
-#define DIVISOR_GUARD(denom)                            \
-	if ((denom) == 0) {                             \
-	        kprintf("%s: %d Zero divisor: " #denom, \
-	                __FILE__, __LINE__);            \
-	}
-
 static void debug_topology_print(void);
 
 boolean_t       topo_dbg = FALSE;
@@ -116,11 +110,23 @@ x86_LLC_info(void)
 {
 	int                 cache_level     = 0;
 	uint32_t            nCPUsSharing    = 1;
+	uint32_t            nThreadsPerCore = 1;
+	uint32_t            nCores;
 	i386_cpu_info_t     *cpuinfo;
 	struct cpu_cache    *cachep;
 	int                 i;
 
 	cpuinfo = cpuid_info();
+	nCores = cpuinfo->core_count;
+	if (nCores == 0) {
+		nCores = 1;
+	}
+	if (cpuinfo->thread_count >= nCores) {
+		nThreadsPerCore = cpuinfo->thread_count / nCores;
+		if (nThreadsPerCore == 0) {
+			nThreadsPerCore = 1;
+		}
+	}
 
 	for (i = 0, cachep = &cpu_caches[0]; i < LCACHE_MAX; i++, cachep++) {
 		if (cachep->type == 0 || cpuid_info()->cache_size[i] == 0) {
@@ -142,6 +148,19 @@ x86_LLC_info(void)
 	}
 
 	/*
+	 * If no unified cache is reported, retain a topology-only L2 node below.
+	 * This gives the scheduler a valid LLC affinity anchor without claiming a
+	 * cache size or line size that CPUID did not provide.
+	 */
+	if (cache_level < 2) {
+		cache_level = 2;
+		nCPUsSharing = nThreadsPerCore;
+	}
+	if (nCPUsSharing == 0) {
+		nCPUsSharing = 1;
+	}
+
+	/*
 	 * Make the level of the LLC be 0 based.
 	 */
 	topoParms.LLCDepth = cache_level - 1;
@@ -152,8 +171,18 @@ x86_LLC_info(void)
 	 */
 	topoParms.maxSharingLLC = nCPUsSharing;
 
-	topoParms.nCoresSharingLLC = nCPUsSharing / (cpuinfo->thread_count /
-	    cpuinfo->core_count);
+	topoParms.nCoresSharingLLC = nCPUsSharing / nThreadsPerCore;
+	if (topoParms.nCoresSharingLLC == 0) {
+		/*
+		 * A cache-sharing count smaller than one SMT core (possible when
+		 * falling back from an empty CPUID leaf 4) still describes at least
+		 * one core; do not let integer truncation erase that topology.
+		 */
+		topoParms.nCoresSharingLLC = 1;
+	}
+	if (topoParms.nCoresSharingLLC > nCores) {
+		topoParms.nCoresSharingLLC = nCores;
+	}
 	topoParms.nLCPUsSharingLLC = nCPUsSharing;
 
 	/*
@@ -166,47 +195,95 @@ x86_LLC_info(void)
 	if (nCPUsSharing > cpuinfo->thread_count) {
 		topoParms.nLCPUsSharingLLC = cpuinfo->thread_count;
 	}
+	if (topoParms.nLCPUsSharingLLC == 0) {
+		topoParms.nLCPUsSharingLLC = 1;
+	}
 }
 
 static void
 initTopoParms(void)
 {
 	i386_cpu_info_t     *cpuinfo;
+	uint32_t            nPCoresPerDie;
 
 	topoParms.stable = FALSE;
 
 	cpuinfo = cpuid_info();
-
+	/*
+	 * Keep topology arithmetic defined even if a VMM returns zero or
+	 * inconsistent package counts. cpuid_set_info() normally normalizes
+	 * these values; repeat the minimum invariants here before using them.
+	 */
+	if (cpuinfo->core_count == 0) {
+		cpuinfo->core_count = cpuinfo->cpuid_cores_per_package;
+		if (cpuinfo->core_count == 0) {
+			cpuinfo->core_count = 1;
+		}
+	}
+	if (cpuinfo->thread_count < cpuinfo->core_count) {
+		cpuinfo->thread_count = cpuinfo->core_count;
+	}
+	if (cpuinfo->thread_count % cpuinfo->core_count != 0) {
+		cpuinfo->core_count = cpuinfo->thread_count;
+	}
+	if (cpuinfo->cpuid_cores_per_package == 0) {
+		cpuinfo->cpuid_cores_per_package = cpuinfo->core_count;
+	}
+	if (cpuinfo->cpuid_logical_per_package < cpuinfo->cpuid_cores_per_package) {
+		cpuinfo->cpuid_logical_per_package = cpuinfo->cpuid_cores_per_package;
+	}
+	if (cpuinfo->cpuid_logical_per_package % cpuinfo->cpuid_cores_per_package != 0) {
+		cpuinfo->cpuid_cores_per_package =
+		    cpuinfo->cpuid_logical_per_package;
+	}
 	PE_parse_boot_argn("-topo", &topo_dbg, sizeof(topo_dbg));
 
 	/*
 	 * We need to start with getting the LLC information correct.
 	 */
 	x86_LLC_info();
+	if (topoParms.maxSharingLLC == 0) {
+		topoParms.maxSharingLLC = 1;
+	}
 
 	/*
 	 * Compute the number of threads (logical CPUs) per core.
 	 */
-	DIVISOR_GUARD(cpuinfo->core_count);
 	topoParms.nLThreadsPerCore = cpuinfo->thread_count / cpuinfo->core_count;
-	DIVISOR_GUARD(cpuinfo->cpuid_cores_per_package);
+	if (topoParms.nLThreadsPerCore == 0) {
+		topoParms.nLThreadsPerCore = 1;
+	}
 	topoParms.nPThreadsPerCore = cpuinfo->cpuid_logical_per_package / cpuinfo->cpuid_cores_per_package;
+	if (topoParms.nPThreadsPerCore == 0) {
+		topoParms.nPThreadsPerCore = 1;
+	}
 
 	/*
 	 * Compute the number of dies per package.
 	 */
-	DIVISOR_GUARD(topoParms.nCoresSharingLLC);
 	topoParms.nLDiesPerPackage = cpuinfo->core_count / topoParms.nCoresSharingLLC;
-	DIVISOR_GUARD(topoParms.nPThreadsPerCore);
-	DIVISOR_GUARD(topoParms.maxSharingLLC / topoParms.nPThreadsPerCore);
-	topoParms.nPDiesPerPackage = cpuinfo->cpuid_cores_per_package / (topoParms.maxSharingLLC / topoParms.nPThreadsPerCore);
+	if (topoParms.nLDiesPerPackage == 0) {
+		topoParms.nLDiesPerPackage = 1;
+	}
+
+	nPCoresPerDie = topoParms.maxSharingLLC / topoParms.nPThreadsPerCore;
+	if (nPCoresPerDie == 0) {
+		nPCoresPerDie = 1;
+	}
+	if (nPCoresPerDie > cpuinfo->cpuid_cores_per_package) {
+		nPCoresPerDie = cpuinfo->cpuid_cores_per_package;
+	}
+	topoParms.nPDiesPerPackage = cpuinfo->cpuid_cores_per_package / nPCoresPerDie;
+	if (topoParms.nPDiesPerPackage == 0) {
+		topoParms.nPDiesPerPackage = 1;
+	}
 
 
 	/*
 	 * Compute the number of cores per die.
 	 */
 	topoParms.nLCoresPerDie = topoParms.nCoresSharingLLC;
-	topoParms.nPCoresPerDie = (topoParms.maxSharingLLC / topoParms.nPThreadsPerCore);
+	topoParms.nPCoresPerDie = nPCoresPerDie;
 
 	/*
 	 * Compute the number of threads per die.
@@ -274,14 +351,20 @@ x86_cache_list(void)
 	x86_cpu_cache_t     *cur    = NULL;
 	x86_cpu_cache_t     *last   = NULL;
 	struct cpu_cache    *cachep;
+	boolean_t           synthetic_llc;
 	int                 i;
+
+	synthetic_llc = (cpuid_info()->cache_size[L2U] == 0 &&
+	    cpuid_info()->cache_size[L3U] == 0);
 
 	/*
 	 * Cons up a list driven not by CPUID leaf 4 (deterministic cache params)
 	 * but by the table above plus parameters already cracked from cpuid...
 	 */
 	for (i = 0, cachep = &cpu_caches[0]; i < LCACHE_MAX; i++, cachep++) {
-		if (cachep->type == 0 || cpuid_info()->cache_size[i] == 0) {
+		if (cachep->type == 0 ||
+		    (cpuid_info()->cache_size[i] == 0 &&
+		    !(synthetic_llc && i == L2U))) {
 			continue;
 		}
 
@@ -294,7 +377,17 @@ x86_cache_list(void)
 		cur->level      = cachep->level;
 		cur->nlcpus     = 0;
 		cur->maxcpus    = cpuid_info()->cache_sharing[i];
+		if (cur->maxcpus == 0 || (synthetic_llc && i == L2U)) {
+			cur->maxcpus = (synthetic_llc && i == L2U) ?
+			    topoParms.nLCPUsSharingLLC : 1;
+			if (cur->maxcpus == 0) {
+				cur->maxcpus = 1;
+			}
+		}
 		cur->partitions = cpuid_info()->cache_partitions[i];
+		if (cur->partitions == 0) {
+			cur->partitions = 1;
+		}
 		cur->cache_size = cpuid_info()->cache_size[i];
 		cur->line_size  = cpuid_info()->cache_linesize;
 

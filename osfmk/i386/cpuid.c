@@ -324,6 +324,8 @@ cpuid_do_was(void)
 }
 
 
+static void cpuid_normalize_topology(i386_cpu_info_t *info_p);
+
 /* this function is Intel-specific */
 static void
 cpuid_set_cache_info( i386_cpu_info_t * info_p )
@@ -335,6 +337,7 @@ cpuid_set_cache_info( i386_cpu_info_t * info_p )
 	unsigned int    i;
 	unsigned int    j;
 	boolean_t       cpuid_deterministic_supported = FALSE;
+	boolean_t       l2_cache_found = FALSE;
 	unsigned int    dcnt = 0;
 
 	DBG("cpuid_set_cache_info(%p)\n", info_p);
@@ -422,6 +425,9 @@ cpuid_set_cache_info( i386_cpu_info_t * info_p )
 		 *	( linesize * sets * associativity * partitions )
 		 */
 		if (type != Lnone) {
+			if (type == L2U) {
+				l2_cache_found = TRUE;
+			}
 			cache_size = cache_linesize * cache_sets *
 			    cache_associativity * cache_partitions;
 			info_p->cache_size[type] = cache_size;
@@ -482,24 +488,26 @@ cpuid_set_cache_info( i386_cpu_info_t * info_p )
 	}
 	DBG(" vm_cache_geometry_colors: %d\n", vm_cache_geometry_colors);
 
-	/*
-	 * If deterministic cache parameters are not available, use
-	 * something else
-	 */
-	if (info_p->cpuid_cores_per_package == 0) {
-		info_p->cpuid_cores_per_package = 1;
+	/* Leaf 4 supplies package cores; legacy L2 sharing needs the final ratio. */
+	cpuid_normalize_topology(info_p);
 
+	/*
+	 * Use legacy L2 data whenever deterministic parameters did not describe
+	 * L2, even if the hypervisor reported only an L1 or L3 cache.
+	 */
+	if (!l2_cache_found) {
 		/* cpuid define in 1024 quantities */
 		info_p->cache_size[L2U] = info_p->cpuid_cache_size * 1024;
-		info_p->cache_sharing[L2U] = 1;
+		info_p->cache_sharing[L2U] = info_p->cpuid_logical_per_package /
+		    info_p->cpuid_cores_per_package;
 		info_p->cache_partitions[L2U] = 1;
 
 		linesizes[L2U] = info_p->cpuid_cache_linesize;
 
 		DBG(" cache_size[L2U]      : %d\n",
 		    info_p->cache_size[L2U]);
-		DBG(" cache_sharing[L2U]   : 1\n");
-		DBG(" cache_partitions[L2U]: 1\n");
+		DBG(" cache_sharing[L2U]   : %d\n", info_p->cache_sharing[L2U]);
+		DBG(" cache_partitions[L2U]: %d\n", info_p->cache_partitions[L2U]);
 		DBG(" linesizes[L2U]       : %d\n",
 		    info_p->cpuid_cache_linesize);
 	}
@@ -513,7 +521,20 @@ cpuid_set_cache_info( i386_cpu_info_t * info_p )
 	} else if (linesizes[L1D]) {
 		info_p->cache_linesize = linesizes[L1D];
 	} else {
-		panic("no linesize");
+		/*
+		 * The legacy cache leaves may be hidden by a VMM even when it
+		 * still advertises the architectural CLFLUSH line size. Cache
+		 * maintenance in loose_ends.c requires this value to be nonzero.
+		 */
+		info_p->cache_linesize = 0;
+		if (info_p->cpuid_features & CPUID_FEATURE_CLFSH) {
+			cpuid_fn(1, reg);
+			info_p->cache_linesize =
+			    bitfield32(reg[ebx], 15, 8) * 8;
+		}
+		if (info_p->cache_linesize == 0) {
+			panic("cpuid_set_cache_info: no usable CLFLUSH line size");
+		}
 	}
 	DBG(" cache_linesize    : %d\n", info_p->cache_linesize);
 
@@ -1041,11 +1062,60 @@ cpuid_set_info(void)
 	DBG("    cpu_subtype: 0x%08x\n", info_p->cpuid_cpu_subtype);
 
 	info_p->cpuid_model_string = ""; /* deprecated */
-
-	/* Init CPU LBRs */
 	i386_lbr_init(info_p, true);
-
 	do_cwas(info_p, FALSE);
+}
+
+static void
+cpuid_normalize_topology(i386_cpu_info_t *info_p)
+{
+	/*
+	 * Treat zero or internally inconsistent topology counts as unavailable
+	 * CPUID/MSR data. Downstream topology arithmetic and the BSD package-count
+	 * sysctl require at least one core and one thread per core.
+	 */
+	if (info_p->cpuid_cores_per_package == 0) {
+		info_p->cpuid_cores_per_package = info_p->core_count;
+		if (info_p->cpuid_cores_per_package == 0) {
+			info_p->cpuid_cores_per_package = 1;
+		}
+	}
+	if (info_p->cpuid_logical_per_package < info_p->cpuid_cores_per_package) {
+		info_p->cpuid_logical_per_package = info_p->cpuid_cores_per_package;
+	}
+	if (info_p->cpuid_logical_per_package < info_p->thread_count) {
+		info_p->cpuid_logical_per_package = info_p->thread_count;
+	}
+	if (info_p->core_count == 0) {
+		info_p->core_count = info_p->cpuid_cores_per_package;
+	}
+	if (info_p->thread_count == 0) {
+		info_p->thread_count = info_p->cpuid_logical_per_package;
+	}
+	if (info_p->thread_count < info_p->core_count) {
+		info_p->thread_count = info_p->core_count;
+	}
+	if (info_p->cpuid_logical_per_package < info_p->thread_count) {
+		info_p->cpuid_logical_per_package = info_p->thread_count;
+	}
+	/*
+	 * Per-package and active counts must describe the same SMT ratio.
+	 * Normalize both together so thread allocation and topology validation
+	 * cannot derive different threads-per-core values from malformed leaves.
+	 */
+	uint32_t package_threads_per_core =
+	    info_p->cpuid_logical_per_package /
+	    info_p->cpuid_cores_per_package;
+	uint32_t active_threads_per_core =
+	    info_p->thread_count / info_p->core_count;
+	if (info_p->cpuid_logical_per_package % info_p->cpuid_cores_per_package ||
+	    info_p->thread_count % info_p->core_count ||
+	    package_threads_per_core != active_threads_per_core) {
+		info_p->cpuid_cores_per_package =
+		    info_p->cpuid_logical_per_package;
+		info_p->core_count = info_p->thread_count;
+	}
+
 }
 
 static struct table {
